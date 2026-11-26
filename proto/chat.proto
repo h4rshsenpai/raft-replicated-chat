@@ -1,0 +1,149 @@
+syntax = "proto3";
+
+package distchat;
+
+// ============================================================================
+// Client <-> Server Service (Divyansh's primary scope)
+// ============================================================================
+service ChatService {
+  // Bidirectional stream: client sends Connect / SendMessage / Heartbeat;
+  // server sends ServerAck / ChatMessage / ErrorNotice.
+  rpc ChatStream(stream ClientFrame) returns (stream ServerFrame);
+}
+
+message ClientFrame {
+  oneof payload {
+    ConnectRequest connect = 1;
+    SendMessageRequest send_msg = 2;
+    ClientPing ping = 3;
+  }
+}
+
+message ConnectRequest {
+  string client_id = 1;
+  string room_id = 2;
+  // Last sequence number this client received and processed.
+  // Use 0 on fresh join; server replays all committed messages with seq > last_seq.
+  uint64 last_seq = 3;
+}
+
+message SendMessageRequest {
+  string client_id = 1;
+  string room_id = 2;
+  // Globally unique per-message ID (e.g., "<client_id>-<uuid/counter>")
+  // Used for idempotency / deduplication on client retries.
+  string msg_id = 3;
+  string body = 4;
+  int64 client_timestamp_ms = 5;
+}
+
+message ClientPing {
+  int64 timestamp_ms = 1;
+}
+
+message ServerFrame {
+  oneof payload {
+    ServerAck ack = 1;
+    ChatMessage message = 2;
+    ErrorNotice error = 3;
+  }
+}
+
+enum AckStatus {
+  ACK_STATUS_UNSPECIFIED = 0;
+  ACK_STATUS_COMMITTED = 1;      // Majority (2/3) fsynced; safe to confirm
+  ACK_STATUS_DUPLICATE = 2;      // Already committed earlier; returning cached seq
+  ACK_STATUS_NOT_OWNER = 3;      // Server is not current owner (includes leader hint)
+  ACK_STATUS_NO_QUORUM = 4;      // Fewer than 2/3 servers alive; cannot commit
+  ACK_STATUS_INTERNAL_ERROR = 5;
+}
+
+message ServerAck {
+  string msg_id = 1;
+  string room_id = 2;
+  uint64 seq = 3;
+  AckStatus status = 4;
+  string detail = 5;
+  string owner_hint = 6; // e.g., "10.0.0.2:50051" if NOT_OWNER
+}
+
+message ChatMessage {
+  string room_id = 1;
+  uint64 seq = 2;
+  string msg_id = 3;
+  string sender_id = 4;
+  string body = 5;
+  int64 server_timestamp_ms = 6;
+}
+
+message ErrorNotice {
+  string code = 1;
+  string message = 2;
+}
+
+// ============================================================================
+// Server <-> Server Service (Contract for Utkarsh's Consensus & Replication)
+// ============================================================================
+service PeerReplicationService {
+  // Replicate one or more sequenced log entries to backup servers.
+  rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+
+  // Periodic heartbeat carrying current epoch/term and room ownership map.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Leader election when an owner fails heartbeat checks.
+  rpc RequestVote(RequestVoteRequest) returns (RequestVoteResponse);
+}
+
+message LogEntryProto {
+  string room_id = 1;
+  uint64 seq = 2;
+  uint64 epoch = 3;
+  string msg_id = 4;
+  string sender_id = 5;
+  string body = 6;
+  int64 server_timestamp_ms = 7;
+}
+
+message AppendEntriesRequest {
+  string leader_id = 1;
+  string room_id = 2;
+  uint64 epoch = 3;
+  uint64 prev_log_seq = 4;
+  uint64 prev_log_epoch = 5;
+  repeated LogEntryProto entries = 6;
+  uint64 leader_commit_seq = 7;
+}
+
+message AppendEntriesResponse {
+  string follower_id = 1;
+  uint64 epoch = 2;
+  bool success = 3;
+  uint64 match_seq = 4;
+}
+
+message HeartbeatRequest {
+  string server_id = 1;
+  uint64 epoch = 2;
+  map<string, uint64> room_commit_seqs = 3;
+}
+
+message HeartbeatResponse {
+  string server_id = 1;
+  uint64 epoch = 2;
+  bool ok = 3;
+}
+
+message RequestVoteRequest {
+  string candidate_id = 1;
+  string room_id = 2;
+  uint64 epoch = 3;
+  uint64 last_log_seq = 4;
+  uint64 last_log_epoch = 5;
+}
+
+message RequestVoteResponse {
+  string voter_id = 1;
+  uint64 epoch = 2;
+  bool vote_granted = 3;
+}
