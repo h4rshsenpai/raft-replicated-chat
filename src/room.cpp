@@ -1,0 +1,465 @@
+#include "room.h"
+#include "channel.h"
+
+#include <grpcpp/grpcpp.h>
+
+#include <chrono>
+#include <algorithm>
+#include <iostream>
+#include <stdexcept>
+#include <syncstream>
+#include <type_traits>
+#include <utility>
+
+namespace distchat {
+namespace {
+
+constexpr std::size_t max_room_requests = 1024;
+constexpr std::size_t max_queued_peer_rpcs = 64;
+constexpr std::chrono::milliseconds peer_rpc_timeout{200};
+constexpr std::size_t max_subscriptions = 64;
+constexpr std::size_t max_pending_sends = 64;
+constexpr std::size_t replay_chunk = 32;
+
+v1::ServerEvent request_error(v1::Error::Code code, const char* description,
+                              const std::string& id = {}) {
+    v1::ServerEvent event;
+    event.mutable_error()->set_code(code);
+    event.mutable_error()->set_description(description);
+    if (id.size() <= max_identifier_bytes) {
+        event.mutable_error()->set_message_id(id);
+    }
+    return event;
+}
+
+v1::ServerEvent acknowledgement(const v1::ChatMessage& message) {
+    v1::ServerEvent event;
+    event.mutable_ack()->set_message_id(message.message_id());
+    event.mutable_ack()->set_room_seq(message.room_seq());
+    return event;
+}
+
+std::array<std::string, 3> identifiers(const std::array<PeerAddress, 3>& members) {
+    return {members[0].id, members[1].id, members[2].id};
+}
+
+}
+
+Room::Room(const std::filesystem::path& wal_path, std::string id,
+           const std::array<PeerAddress, 3>& members)
+    : wal_(wal_path),
+      raft_(wal_, id, room_id, identifiers(members), Raft::Clock::now(), std::random_device{}()),
+      id_(std::move(id)) {
+    history_.synchronize(raft_.entries(), 0);
+    for (const auto& member : members) {
+        addresses_.emplace(member.id, member.address);
+        if (member.id != id_) {
+            stubs_.emplace(member.id, v1::ReplicationService::NewStub(
+                make_channel(member.address)));
+        }
+    }
+    for (auto& sender : senders_) {
+        sender = std::jthread([this](std::stop_token stop) {
+            try {
+                send(stop);
+            } catch (const std::exception& error) {
+                fail(std::current_exception(), error.what());
+            }
+        });
+    }
+    worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
+}
+
+Room::~Room() {
+    stop();
+}
+
+void Room::stop() {
+    worker_.request_stop();
+    for (auto& sender : senders_) {
+        sender.request_stop();
+    }
+    stop_pending(std::make_exception_ptr(std::runtime_error("Room is stopping")));
+    incoming_.notify_all();
+    outgoing_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    for (auto& sender : senders_) {
+        if (sender.joinable()) {
+            sender.join();
+        }
+    }
+}
+
+template <typename Function>
+auto Room::call(Function function) -> std::invoke_result_t<Function, Raft&> {
+    using Result = std::invoke_result_t<Function, Raft&>;
+    auto promise = std::make_shared<std::promise<Result>>();
+    auto future = promise->get_future();
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_) {
+            throw std::runtime_error("Room is unavailable");
+        }
+        if (tasks_.size() >= max_room_requests) {
+            throw std::overflow_error("Room request queue is full");
+        }
+        tasks_.push_back({
+            [promise, function = std::move(function)](Raft& raft) {
+                if constexpr (std::is_void_v<Result>) {
+                    function(raft);
+                    promise->set_value();
+                } else {
+                    promise->set_value(function(raft));
+                }
+            },
+            [promise](std::exception_ptr error) { promise->set_exception(error); },
+            true,
+        });
+    }
+    incoming_.notify_one();
+    return future.get();
+}
+
+v1::RoomInfo Room::info() {
+    return call([this](Raft& raft) {
+        const auto state = raft.status();
+        v1::RoomInfo info;
+        info.set_room_id(room_id);
+        info.set_leader_id(state.leader_id);
+        if (!state.leader_id.empty()) {
+            info.set_leader_address(addresses_.at(state.leader_id));
+        }
+        info.set_term(state.term);
+        info.set_ready(state.ready);
+        info.set_commit_index(state.commit_index);
+        info.set_last_log_index(state.last_log_index);
+        info.set_last_committed_room_seq(state.last_committed_seq);
+        return info;
+    });
+}
+
+v1::VoteResponse Room::vote(const v1::VoteRequest& request) {
+    return call([request](Raft& raft) { return raft.receive_vote(request, Raft::Clock::now()); });
+}
+
+v1::AppendResponse Room::append(const v1::AppendRequest& request) {
+    return call([request](Raft& raft) { return raft.receive_append(request, Raft::Clock::now()); });
+}
+
+v1::ServerEvent Room::owner_hint() const {
+    const auto state = raft_.status();
+    if (!state.leader_id.empty() && state.leader_id != id_) {
+        v1::ServerEvent event;
+        auto* redirect = event.mutable_redirect();
+        redirect->set_leader_id(state.leader_id);
+        redirect->set_leader_address(addresses_.at(state.leader_id));
+        redirect->set_term(state.term);
+        return event;
+    }
+    return request_error(v1::Error::NOT_READY, "Room has no ready owner; retry discovery");
+}
+
+std::shared_ptr<ChatSession> Room::open(const v1::Open& request) {
+    return call([this, request](Raft& raft) {
+        auto session = std::make_shared<ChatSession>(request.client_id());
+        const auto reject = [&](v1::ServerEvent event, grpc::StatusCode code) {
+            const auto description = event.has_error()
+                ? event.error().description() : "Connect to the room owner";
+            session->enqueue(std::move(event));
+            session->finish({code, description});
+            return session;
+        };
+        if (request.room_id() != room_id) {
+            return reject(request_error(v1::Error::UNKNOWN_ROOM, "Unknown room"),
+                          grpc::StatusCode::NOT_FOUND);
+        }
+        if (request.client_id().empty() || request.client_id().size() > max_identifier_bytes) {
+            return reject(request_error(v1::Error::INVALID_REQUEST, "Client ID must contain 1-128 bytes"),
+                          grpc::StatusCode::INVALID_ARGUMENT);
+        }
+        if (!raft.status().ready) {
+            return reject(owner_hint(), grpc::StatusCode::UNAVAILABLE);
+        }
+        if (request.after_seq() > history_.last_sequence()) {
+            return reject(request_error(v1::Error::INVALID_CURSOR, "Cursor exceeds committed history"),
+                          grpc::StatusCode::INVALID_ARGUMENT);
+        }
+        std::erase_if(subscriptions_, [](const auto& value) { return value.session->closed(); });
+        if (subscriptions_.size() >= max_subscriptions) {
+            return reject(request_error(v1::Error::RESOURCE_EXHAUSTED, "Room subscriber limit reached"),
+                          grpc::StatusCode::RESOURCE_EXHAUSTED);
+        }
+        subscriptions_.push_back({session, request.after_seq() + 1, history_.last_sequence(), {}});
+        v1::ServerEvent event;
+        event.mutable_ready()->set_room_id(room_id);
+        session->enqueue(std::move(event));
+        return session;
+    });
+}
+
+void Room::submit(const std::shared_ptr<ChatSession>& session, const v1::ClientEvent& event) {
+    call([this, session, event](Raft& raft) {
+        const auto it = std::find_if(subscriptions_.begin(), subscriptions_.end(),
+                                    [&](const auto& value) { return value.session == session; });
+        if (it == subscriptions_.end() || session->closed()) {
+            return;
+        }
+        if (!raft.status().ready) {
+            session->enqueue(owner_hint());
+            session->finish({grpc::StatusCode::UNAVAILABLE, "Room ownership changed"});
+            return;
+        }
+        if (!event.has_send()) {
+            session->enqueue(request_error(v1::Error::INVALID_REQUEST, "Expected Send after Open"));
+            return;
+        }
+        const auto& send = event.send();
+        if (send.message_id().empty() || send.message_id().size() > max_identifier_bytes ||
+            send.payload().size() > Raft::max_message_bytes) {
+            session->enqueue(request_error(v1::Error::INVALID_REQUEST,
+                "Send requires a 1-128 byte ID and at most 16 KiB of payload", send.message_id()));
+            return;
+        }
+        auto index = history_.find(session->client_id, send.message_id());
+        if (index) {
+            const auto& original = raft.entries().at(*index - 1).message();
+            if (original.payload() != send.payload()) {
+                session->enqueue(request_error(v1::Error::ID_CONFLICT,
+                    "Retry ID already belongs to a different payload", send.message_id()));
+                return;
+            }
+            if (*index <= raft.status().commit_index) {
+                session->enqueue(acknowledgement(original));
+                return;
+            }
+        }
+        if (!it->waiting.contains(send.message_id()) && it->waiting.size() >= max_pending_sends) {
+            session->enqueue(request_error(v1::Error::RESOURCE_EXHAUSTED,
+                "Session has too many unacknowledged sends; retry later", send.message_id()));
+            return;
+        }
+        if (!index) {
+            v1::ChatMessage message;
+            message.set_room_id(room_id);
+            message.set_client_id(session->client_id);
+            message.set_message_id(send.message_id());
+            message.set_payload(send.payload());
+            index = raft.propose(message, Raft::Clock::now());
+        }
+        it->waiting.emplace(send.message_id(), *index);
+    });
+}
+
+void Room::close(const std::shared_ptr<ChatSession>& session) {
+    session->finish(grpc::Status::OK);
+    output_drained();
+}
+
+void Room::output_drained() {
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_) {
+            return;
+        }
+        output_drained_ = true;
+    }
+    incoming_.notify_one();
+}
+
+void Room::pump_sessions() {
+    const auto state = raft_.status();
+    for (auto& subscription : subscriptions_) {
+        auto& session = subscription.session;
+        if (session->closed()) {
+            continue;
+        }
+        if (!state.ready) {
+            session->enqueue(owner_hint());
+            session->finish({grpc::StatusCode::UNAVAILABLE, "Room ownership changed"});
+            continue;
+        }
+        const auto live_start = std::max(subscription.replay_end, subscription.next_sequence - 1);
+        if (history_.last_sequence() - live_start > ChatSession::capacity) {
+            session->abort({grpc::StatusCode::RESOURCE_EXHAUSTED, "Slow client fell behind live delivery"});
+            continue;
+        }
+        for (auto it = subscription.waiting.begin(); it != subscription.waiting.end();) {
+            if (it->second <= state.commit_index) {
+                session->enqueue(acknowledgement(raft_.entries().at(it->second - 1).message()));
+                it = subscription.waiting.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (std::size_t count = 0; count < replay_chunk && session->space() > 0 &&
+             subscription.next_sequence <= history_.last_sequence(); ++count) {
+            v1::ServerEvent event;
+            *event.mutable_message() = history_.at_sequence(subscription.next_sequence, raft_.entries());
+            if (!session->enqueue(std::move(event))) {
+                break;
+            }
+            ++subscription.next_sequence;
+        }
+    }
+    std::erase_if(subscriptions_, [](const auto& value) { return value.session->closed(); });
+}
+
+void Room::close_sessions() {
+    for (auto& subscription : subscriptions_) {
+        subscription.session->abort({grpc::StatusCode::UNAVAILABLE, "Room is stopping"});
+    }
+    subscriptions_.clear();
+}
+
+void Room::stop_pending(std::exception_ptr error) {
+    std::deque<Task> pending;
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+        pending.swap(tasks_);
+    }
+    for (auto& task : pending) {
+        task.reject(error);
+    }
+}
+
+void Room::fail(std::exception_ptr error, const char* description) {
+    failed_.store(true);
+    std::osyncstream(std::cerr) << "node=" << id_ << " room=" << room_id
+                               << " fatal=" << description << '\n';
+    stop_pending(error);
+    incoming_.notify_all();
+    outgoing_.notify_all();
+}
+
+void Room::observe(const RaftStatus& before) {
+    const auto after = raft_.status();
+    if (before.role != after.role || before.term != after.term ||
+        before.leader_id != after.leader_id || before.ready != after.ready ||
+        before.commit_index != after.commit_index) {
+        std::osyncstream(std::clog)
+            << "node=" << id_ << " room=" << room_id << " term=" << after.term
+            << " role=" << role_name(after.role) << " leader=" << after.leader_id
+            << " ready=" << after.ready << " commit_index=" << after.commit_index
+            << " room_seq=" << after.last_committed_seq << '\n';
+    }
+}
+
+void Room::flush_outbound() {
+    auto batch = raft_.take_outbound();
+    if (batch.empty()) {
+        return;
+    }
+    {
+        std::lock_guard lock(outgoing_mutex_);
+        if (requests_.size() + batch.size() > max_queued_peer_rpcs) {
+            throw std::runtime_error("Peer RPC queue is full");
+        }
+        for (auto& request : batch) {
+            requests_.push_back(std::move(request));
+        }
+    }
+    outgoing_.notify_all();
+}
+
+void Room::run(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+        std::optional<Task> task;
+        {
+            std::unique_lock lock(mutex_);
+            incoming_.wait_until(lock, stop, raft_.next_deadline(),
+                                 [this] { return stopping_ || output_drained_ || !tasks_.empty(); });
+            if (stopping_ || stop.stop_requested()) {
+                break;
+            }
+            if (!tasks_.empty()) {
+                task = std::move(tasks_.front());
+                tasks_.pop_front();
+            }
+            output_drained_ = false;
+        }
+        const auto before = raft_.status();
+        try {
+            if (task) {
+                try {
+                    task->run(raft_);
+                } catch (const std::invalid_argument&) {
+                    if (!task->external) {
+                        throw;
+                    }
+                    task->reject(std::current_exception());
+                }
+                task.reset();
+            }
+            raft_.tick(Raft::Clock::now());
+            history_.synchronize(raft_.entries(), raft_.status().commit_index);
+            pump_sessions();
+            flush_outbound();
+            observe(before);
+        } catch (const std::exception& error) {
+            const auto failure = std::current_exception();
+            if (task) {
+                task->reject(failure);
+            }
+            fail(failure, error.what());
+            break;
+        }
+    }
+    close_sessions();
+}
+
+void Room::send(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+        OutboundRpc rpc{};
+        {
+            std::unique_lock lock(outgoing_mutex_);
+            outgoing_.wait(lock, stop, [this] { return failed_.load() || !requests_.empty(); });
+            if (failed_.load() || stop.stop_requested()) {
+                break;
+            }
+            rpc = std::move(requests_.front());
+            requests_.pop_front();
+        }
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + peer_rpc_timeout);
+        std::optional<PeerReply> reply;
+        grpc::Status result;
+        auto& stub = stubs_.at(rpc.peer_id);
+        if (const auto* request = std::get_if<v1::VoteRequest>(&rpc.request)) {
+            v1::VoteResponse response;
+            result = stub->RequestVote(&context, *request, &response);
+            if (result.ok()) {
+                reply = std::move(response);
+            }
+        } else {
+            v1::AppendResponse response;
+            result = stub->AppendEntries(&context, std::get<v1::AppendRequest>(rpc.request), &response);
+            if (result.ok()) {
+                reply = std::move(response);
+            }
+        }
+        if (!result.ok()) {
+            std::osyncstream(std::clog) << "node=" << id_ << " peer=" << rpc.peer_id
+                                      << " rpc_error=" << result.error_code()
+                                      << " detail=" << result.error_message() << '\n';
+        }
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_) {
+                return;
+            }
+            tasks_.push_back({
+                [peer = rpc.peer_id, serial = rpc.serial, reply = std::move(reply)](Raft& raft) {
+                    raft.complete(peer, serial, reply, Raft::Clock::now());
+                },
+                [](std::exception_ptr) {},
+                false,
+            });
+        }
+        incoming_.notify_one();
+    }
+}
+
+}

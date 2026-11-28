@@ -1,4 +1,7 @@
-# Distributed Chat
+---
+title: Distributed Chat
+description: Fault-tolerant chat with three servers and durable ordered room logs
+---
 
 Fault-tolerant distributed chat: three servers, per-room sequencers, replicated durable logs, 
 
@@ -34,8 +37,195 @@ committed sequence number.
 
 ## Status
 
-Design phase.
+Step 1 is implemented: CMake build, generated gRPC/Protobuf contracts, and
+durable per-room WAL storage with automated tests.
+
+Step 2 is implemented: three server processes elect an owner for `general`,
+durably replicate the room log, activate the owner with a current-term NOOP,
+and recover after an owner failure or a full cluster restart.
+
+Step 3 is implemented: terminal clients send over bidirectional chat streams,
+receive ACKs only after durable majority commitment, deduplicate retries, and
+resume ordered delivery from their last processed sequence after reconnecting.
+
+Only `general` is active. Additional rooms belong to Step 4; application
+batching, the measurement driver, and latency/recovery reports belong to Step 5.
+
+## Design
+
+See the [development architecture](docs/architecture.md) for the C++ design,
+replication and failover rules, client behavior, implementation order, and
+verification criteria. It follows the [scope report](docs/scope_report.pdf).
 
 ## Setup and usage
 
-To be added.
+Build inside Linux or Ubuntu on WSL2. Native Windows builds are not supported;
+storage uses POSIX file operations and `fsync`.
+
+### Dependencies
+
+Install these packages inside Ubuntu:
+
+```bash
+sudo apt update
+sudo apt install build-essential cmake ninja-build pkg-config libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+```
+
+### Build and test
+
+Open an Ubuntu/WSL terminal in the repository root, then run:
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure
+```
+
+The build generates protobuf and gRPC C++ files automatically. Do not edit or
+commit generated files. Build output stays in the ignored `build` directory.
+The nine storage tests cover restart/replay, durable term/vote rules, suffix replacement,
+partial records, corruption, malformed operations, size limits, exclusive
+ownership of a WAL, and failure during a write.
+
+Ten deterministic Raft tests cover elections, durable votes, activation,
+majority/current-term commitment, proven heartbeat prefixes, conflicting logs,
+stale owners, lost majority, malformed requests, and storage failure.
+A baseline process-level test starts three real servers on temporary local ports,
+stops the owner, restarts it, removes the majority, and restarts the full cluster.
+It checks that the inherited message and agreed committed log prefix survive.
+The process test preloads its message fixture; it does not exercise client chat yet.
+Each convergence phase allows 30 seconds for process startup and gRPC connection
+establishment. This is a test deadline, not a measured recovery time.
+
+Four chat-state tests cover recovered pending IDs, committed replay, suffix
+replacement, duplicate-log rejection, and output backpressure. Three client
+tests cover lost ACKs, sequence-gap repair, and waiting for delivery when an ACK
+arrives first.
+
+A second process-level scenario exercises real chat streams and the terminal
+executable. It checks retries on overlapping sessions, ID conflicts, invalid
+cursors and payload limits, disconnect/replay with concurrent live traffic,
+long replay, concurrent senders, automatic failover, loss of majority, full
+restart, and shutdown with an active stream. It compares all committed message
+IDs, payloads, and sequences against the sends and observed ACKs.
+
+### Run three servers
+
+After building, run each command in a separate Ubuntu terminal at the repository root:
+
+```bash
+./build/distchat_server --id a
+```
+
+```bash
+./build/distchat_server --id b
+```
+
+```bash
+./build/distchat_server --id c
+```
+
+The default addresses are `127.0.0.1:50051`, `127.0.0.1:50052`, and
+`127.0.0.1:50053`. Data is stored under `data/a`, `data/b`, and `data/c`.
+Logs report `role=leader ready=1` when an owner has committed its activation
+NOOP. Followers report their known leader but do not advertise readiness.
+Visible message sequence remains zero in an empty room; NOOPs use only log indices.
+
+Stop a server with Ctrl+C and restart the same command to rejoin with its saved
+data. It starts as a follower; subsequent elections may change the owner.
+Do not remove or reassign data folders, change the three member identities,
+or run multiple clusters against the same folders.
+For a crash/failover demonstration, use the automated scenario:
+
+```bash
+ctest --test-dir build -R '^cluster[.]' --output-on-failure
+```
+
+Without a majority, no new log entries can commit. An isolated owner stops
+advertising readiness after about one second without a current-term peer reply.
+Election and recovery timing depends on scheduling and network conditions.
+
+Use `--data-dir directory` for a different server data folder. For custom
+addresses, provide the same complete membership list to every server, for example:
+
+```bash
+./build/distchat_server --id a --peer a=127.0.0.1:51051 --peer b=127.0.0.1:51052 --peer c=127.0.0.1:51053
+```
+
+Start the other two commands with `--id b` and `--id c` and the same peer list.
+`--listen host:port` optionally sets the local bind address separately from the
+advertised peer address. This unauthenticated course-project server is for
+local development or a trusted cluster network, not public internet exposure.
+
+### Storage foundation
+
+The [WAL implementation](src/wal.h) opens a room log inside an existing directory.
+Each successful mutation completes an `fsync` before returning. Opening a log
+replays its history, reports and removes an incomplete final record, and rejects
+complete corrupted records. An I/O error makes that WAL instance unusable.
+
+Stored entries are not necessarily committed messages. The
+[Raft implementation](src/raft.h) establishes quorum commitment and assigns
+visible sequences through its internal proposal API. Only the room worker
+mutates Raft and storage state; peer RPCs run separately with bounded queues
+and 200 ms deadlines. A storage or consistency failure stops the server.
+Peer channels use 100 ms initial reconnect backoff, capped at one second.
+Client delivery and retry deduplication run on that same room worker.
+
+File-descriptor ownership and durable sync operations share a small
+[POSIX helper](src/file_io.h). Worker failures use one cleanup path that stops
+the room and rejects pending requests. Comments explain durability and thread
+lifetime constraints; protocol validation remains at the storage and consensus
+boundaries.
+
+### Join the conversation
+
+With the three servers running, open two more Ubuntu terminals and run:
+
+```bash
+./build/distchat_client --client-id alice
+```
+
+```bash
+./build/distchat_client --client-id bob
+```
+
+Type a line and press Enter to send. Committed messages appear as
+`[sequence] client: payload`; ACK diagnostics identify the message ID and its
+original sequence. The sender displays the same committed Message event as
+other subscribers, not a local echo.
+
+Client IDs default to random UUIDs when `--client-id` is omitted. Every new
+message gets its own UUID. Both IDs remain unchanged during retries.
+The client automatically discovers the ready owner and reconnects on failure.
+
+* `/retry` resends pending messages using their original IDs and payloads.
+* `/disconnect` cancels the current stream and reconnects with the saved cursor.
+* `/quit` or end-of-input waits up to 30 seconds for ACKs and their delivery.
+  The client exits unsuccessfully if an outcome remains unknown.
+* Ctrl+C stops promptly. Unconfirmed sends may still commit; it does not undo them.
+
+For custom server addresses, provide the whole cluster list:
+
+```bash
+./build/distchat_client --room general --server 127.0.0.1:51051 --server 127.0.0.1:51052 --server 127.0.0.1:51053
+```
+
+The client retries unacknowledged sends after about two seconds and uses bounded,
+jittered reconnect backoff. Streams renew automatically after a 30-second
+deadline so blocked synchronous I/O is bounded. Renewal retains the cursor and
+pending sends; idle clients may reconnect periodically.
+
+Client cursors and outboxes are in memory, not saved across client process
+restarts. There is no durable client outbox in this milestone.
+The client outbox and each server session allow 64 pending sends.
+Each room allows 64 subscribers. Session output queues hold at most 128 events;
+replay uses chunks of at most 32 messages. Slow streams are cancelled with an
+explicit server-side error rather than blocking replication; clients replay
+from their own processed cursors.
+
+Run the complete conversation failure scenario with:
+
+```bash
+ctest --test-dir build -R '^cluster[.]chat$' --output-on-failure
+```

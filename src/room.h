@@ -1,0 +1,97 @@
+#pragma once
+
+#include "chat.grpc.pb.h"
+#include "chat_history.h"
+#include "chat_session.h"
+#include "raft.h"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <future>
+#include <memory>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+namespace distchat {
+
+struct PeerAddress {
+    std::string id;
+    std::string address;
+};
+
+class Room {
+public:
+    static constexpr const char* room_id = "general";
+
+    Room(const std::filesystem::path& wal_path, std::string id,
+         const std::array<PeerAddress, 3>& members);
+    ~Room();
+    Room(const Room&) = delete;
+    Room& operator=(const Room&) = delete;
+
+    v1::RoomInfo info();
+    v1::VoteResponse vote(const v1::VoteRequest& request);
+    v1::AppendResponse append(const v1::AppendRequest& request);
+    std::shared_ptr<ChatSession> open(const v1::Open& request);
+    void submit(const std::shared_ptr<ChatSession>& session, const v1::ClientEvent& event);
+    void close(const std::shared_ptr<ChatSession>& session);
+    void output_drained();
+    // Called by the server lifecycle thread, never by a room or peer worker.
+    void stop();
+    bool failed() const noexcept { return failed_.load(); }
+
+private:
+    struct Subscription {
+        std::shared_ptr<ChatSession> session;
+        std::uint64_t next_sequence;
+        std::uint64_t replay_end;
+        std::map<std::string, std::uint64_t> waiting;
+    };
+    struct Task {
+        std::function<void(Raft&)> run;
+        std::function<void(std::exception_ptr)> reject;
+        bool external = false;
+    };
+
+    template <typename Function>
+    auto call(Function function) -> std::invoke_result_t<Function, Raft&>;
+    void run(std::stop_token stop);
+    void send(std::stop_token stop);
+    void flush_outbound();
+    void observe(const RaftStatus& before);
+    void stop_pending(std::exception_ptr error);
+    void fail(std::exception_ptr error, const char* description);
+    v1::ServerEvent owner_hint() const;
+    void pump_sessions();
+    void close_sessions();
+
+    Wal wal_;
+    Raft raft_;
+    ChatHistory history_;
+    std::vector<Subscription> subscriptions_;
+    std::string id_;
+    std::map<std::string, std::string> addresses_;
+    std::map<std::string, std::unique_ptr<v1::ReplicationService::Stub>> stubs_;
+    std::mutex mutex_;
+    std::condition_variable_any incoming_;
+    std::deque<Task> tasks_;
+    bool stopping_ = false;
+    bool output_drained_ = false;
+    std::atomic<bool> failed_{false};
+    std::mutex outgoing_mutex_;
+    std::condition_variable_any outgoing_;
+    std::deque<OutboundRpc> requests_;
+    std::array<std::jthread, 2> senders_;
+    std::jthread worker_;
+};
+
+}

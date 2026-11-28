@@ -1,0 +1,153 @@
+syntax = "proto3";
+
+package distchat.v1;
+
+service ChatService {
+  rpc GetRoomInfo(RoomRequest) returns (RoomInfo);
+  rpc Chat(stream ClientEvent) returns (stream ServerEvent);
+}
+
+service ReplicationService {
+  rpc RequestVote(VoteRequest) returns (VoteResponse);
+  rpc AppendEntries(AppendRequest) returns (AppendResponse);
+}
+
+message RoomRequest {
+  string room_id = 1;
+}
+
+message RoomInfo {
+  string room_id = 1;
+  string leader_id = 2;
+  string leader_address = 3;
+  uint64 term = 4;
+  bool ready = 5;
+  uint64 commit_index = 6;
+  uint64 last_log_index = 7;
+  uint64 last_committed_room_seq = 8;
+}
+
+message Open {
+  string room_id = 1;
+  string client_id = 2;
+  uint64 after_seq = 3;
+}
+
+message Send {
+  string message_id = 1;
+  bytes payload = 2;
+}
+
+message ClientEvent {
+  oneof event {
+    Open open = 1;
+    Send send = 2;
+  }
+}
+
+message Ready {
+  string room_id = 1;
+}
+
+message Ack {
+  string message_id = 1;
+  uint64 room_seq = 2;
+}
+
+message ChatMessage {
+  string room_id = 1;
+  string client_id = 2;
+  string message_id = 3;
+  uint64 room_seq = 4;
+  bytes payload = 5;
+}
+
+message Redirect {
+  string leader_id = 1;
+  string leader_address = 2;
+  uint64 term = 3;
+}
+
+message Error {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    INVALID_REQUEST = 1;
+    UNKNOWN_ROOM = 2;
+    ID_CONFLICT = 3;
+    INVALID_CURSOR = 4;
+    NOT_READY = 5;
+    RESOURCE_EXHAUSTED = 6;
+  }
+  Code code = 1;
+  string description = 2;
+  string message_id = 3;
+}
+
+message ServerEvent {
+  oneof event {
+    Ready ready = 1;
+    Ack ack = 2;
+    ChatMessage message = 3;
+    Redirect redirect = 4;
+    Error error = 5;
+  }
+}
+
+message LogEntry {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    MESSAGE = 1;
+    NOOP = 2;
+  }
+  uint64 log_index = 1;
+  uint64 term = 2;
+  Kind kind = 3;
+  ChatMessage message = 4;
+}
+
+message VoteRequest {
+  string room_id = 1;
+  string candidate_id = 2;
+  uint64 term = 3;
+  uint64 last_log_index = 4;
+  uint64 last_log_term = 5;
+}
+
+message VoteResponse {
+  uint64 term = 1;
+  bool vote_granted = 2;
+}
+
+message AppendRequest {
+  string room_id = 1;
+  string leader_id = 2;
+  uint64 term = 3;
+  uint64 prev_log_index = 4;
+  uint64 prev_log_term = 5;
+  repeated LogEntry entries = 6;
+  uint64 leader_commit = 7;
+}
+
+message AppendResponse {
+  uint64 term = 1;
+  bool success = 2;
+  uint64 match_index = 3;
+}
+
+// Local WAL records are not sent over RPC.
+message HardState {
+  uint64 current_term = 1;
+  string voted_for = 2;
+}
+
+message EntryBatch {
+  repeated LogEntry entries = 1;
+}
+
+message WalRecord {
+  oneof operation {
+    HardState hard_state = 1;
+    EntryBatch append = 2;
+    uint64 truncate_from = 3;
+  }
+}
