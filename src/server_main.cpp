@@ -174,6 +174,7 @@ int main(int argc, char** argv) {
         grpc::ServerBuilder builder;
         builder.SetMaxReceiveMessageSize(static_cast<int>(distchat::Raft::max_rpc_bytes));
         builder.SetMaxSendMessageSize(static_cast<int>(distchat::Raft::max_rpc_bytes));
+        distchat::accept_client_keepalive(builder);
         int port = 0;
         builder.AddListeningPort(config.listen, grpc::InsecureServerCredentials(), &port);
         builder.RegisterService(static_cast<distchat::v1::ChatService::Service*>(&services));

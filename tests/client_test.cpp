@@ -124,6 +124,7 @@ private:
 void exercise(bool gap, bool ack_first = false) {
     ScriptedOwner owner(gap, ack_first);
     grpc::ServerBuilder builder;
+    accept_client_keepalive(builder);
     int port = 0;
     builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
     builder.RegisterService(&owner);

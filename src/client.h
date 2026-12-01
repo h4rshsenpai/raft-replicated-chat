@@ -73,6 +73,7 @@ private:
     std::atomic<bool> failed_{false};
     std::shared_ptr<grpc::ClientContext> active_;
     std::size_t preferred_ = 0;
+    std::size_t server_ = 0;
     std::jthread worker_;
 };
 

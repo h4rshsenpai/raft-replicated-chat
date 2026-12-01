@@ -16,7 +16,6 @@ namespace {
 using namespace std::chrono_literals;
 constexpr auto retry_delay = 2s;
 constexpr auto discovery_timeout = 400ms;
-constexpr auto stream_lifetime = 30s;
 constexpr std::size_t outbox_capacity = 64;
 
 std::string uuid() {
@@ -60,7 +59,7 @@ Client::Client(ClientConfig config, std::ostream& output, std::ostream& diagnost
         if (!valid_address(address) || !unique.insert(address).second) {
             throw std::invalid_argument("Server addresses must be distinct host:port values");
         }
-        stubs_.push_back(v1::ChatService::NewStub(make_channel(address)));
+        stubs_.push_back(v1::ChatService::NewStub(make_client_channel(address)));
     }
     worker_ = std::jthread([this](std::stop_token stop) {
         try {
@@ -220,15 +219,16 @@ void Client::run(std::stop_token stop) {
 }
 
 bool Client::connect(std::size_t server, std::stop_token stop) {
+    // No deadline: channel keepalive (make_client_channel) ends the blocking
+    // Read below if the server stops responding.
     auto context = std::make_shared<grpc::ClientContext>();
-    // Bound blocked synchronous I/O; stream renewal preserves cursor and outbox.
-    context->set_deadline(std::chrono::system_clock::now() + stream_lifetime);
     {
         std::lock_guard lock(mutex_);
         if (stopping_) {
             return false;
         }
         ready_ = false;
+        server_ = server;
         active_ = context;
         for (auto& pending : pending_) {
             pending.sent = {};
@@ -328,6 +328,8 @@ bool Client::receive(const v1::ServerEvent& event) {
             throw std::runtime_error("Invalid Ready event");
         }
         ready_ = true;
+        report("owner_ready: room=" + config_.room + " server=" + config_.servers[server_] +
+               " cursor=" + std::to_string(cursor_) + " pending=" + std::to_string(pending_.size()));
         changed_.notify_all();
         return true;
     case v1::ServerEvent::kMessage: {
