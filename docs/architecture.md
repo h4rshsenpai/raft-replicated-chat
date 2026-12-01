@@ -75,5 +75,7 @@ src/client.{h,cpp}          Leader discovery, outbox retries, cursor replay
 src/client_main.cpp         Terminal client CLI
 tools/demo_main.cpp         Latency, throughput, and crash-recovery driver
 tools/verify_main.cpp       Read-only committed WAL prefix verifier
+tools/harness.h             Local 3-server cluster and raw Chat stream (demo + tests)
+tools/process.h             Child process control and port reservation
 tests/                      Unit and multi-process cluster tests (39 cases)
 ```

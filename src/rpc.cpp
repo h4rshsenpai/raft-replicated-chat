@@ -6,12 +6,15 @@
 #include <syncstream>
 #include <thread>
 
+using namespace std;
+
 namespace distchat {
 
 namespace {
 
 template <typename Function>
-grpc::Status handle(const RoomMap& rooms, const std::string& room_id, Function function) {
+// finds the room and turns its exceptions into grpc status codes
+grpc::Status handle(const RoomMap& rooms, const string& room_id, Function function) {
     const auto room = rooms.find(room_id);
     if (room == rooms.end()) {
         return {grpc::StatusCode::NOT_FOUND, "Unknown room"};
@@ -19,12 +22,12 @@ grpc::Status handle(const RoomMap& rooms, const std::string& room_id, Function f
     try {
         function(*room->second);
         return grpc::Status::OK;
-    } catch (const std::invalid_argument& error) {
+    } catch (const invalid_argument& error) {
         return {grpc::StatusCode::INVALID_ARGUMENT, error.what()};
-    } catch (const std::overflow_error& error) {
+    } catch (const overflow_error& error) {
         return {grpc::StatusCode::RESOURCE_EXHAUSTED, error.what()};
-    } catch (const std::exception& error) {
-        std::osyncstream(std::cerr) << "room=" << room_id << " request_error=" << error.what() << '\n';
+    } catch (const exception& error) {
+        osyncstream(cerr) << "room=" << room_id << " request_error=" << error.what() << '\n';
         return {grpc::StatusCode::UNAVAILABLE, error.what()};
     }
 }
@@ -52,7 +55,7 @@ grpc::Status Services::Chat(
         return {grpc::StatusCode::NOT_FOUND, "Unknown room"};
     }
     auto& room = *found->second;
-    std::shared_ptr<ChatSession> session;
+    shared_ptr<ChatSession> session;
     try {
         session = room.open(first.open());
         if (session->closed()) {
@@ -64,7 +67,7 @@ grpc::Status Services::Chat(
             return session->status();
         }
         session->attach_cancel([context] { context->TryCancel(); });
-        std::jthread writer([&] {
+        jthread writer([&] {
             try {
                 while (auto event = session->next()) {
                     if (!stream->Write(*event)) {
@@ -76,7 +79,7 @@ grpc::Status Services::Chat(
                 if (!session->status().ok()) {
                     session->interrupt();
                 }
-            } catch (const std::exception& error) {
+            } catch (const exception& error) {
                 session->abort({grpc::StatusCode::INTERNAL, error.what()});
             }
         });
@@ -86,20 +89,23 @@ grpc::Status Services::Chat(
                 room.submit(session, event);
             }
             room.close(session);
-        } catch (const std::exception& error) {
+        } catch (const exception& error) {
             session->abort({grpc::StatusCode::UNAVAILABLE, error.what()});
         }
         writer.join();
         session->detach();
         const auto status = session->status();
-        return context->IsCancelled() && status.ok()
-            ? grpc::Status{grpc::StatusCode::CANCELLED, "Chat cancelled"} : status;
-    } catch (const std::exception& error) {
+        // client left but nothing broke, report cancelled instead of ok
+        if (context->IsCancelled() && status.ok()) {
+            return {grpc::StatusCode::CANCELLED, "Chat cancelled"};
+        }
+        return status;
+    } catch (const exception& error) {
         if (session) {
             session->abort({grpc::StatusCode::UNAVAILABLE, error.what()});
             session->detach();
         }
-        std::osyncstream(std::cerr) << "chat_error=" << error.what() << '\n';
+        osyncstream(cerr) << "chat_error=" << error.what() << '\n';
         return {grpc::StatusCode::UNAVAILABLE, error.what()};
     }
 }

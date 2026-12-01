@@ -37,6 +37,7 @@ private:
 
 inline void sync_file(int fd, const char* operation) {
     int result = 0;
+    // fsync can get interrupted by a signal, just retry
     do {
         result = ::fsync(fd);
     } while (result < 0 && errno == EINTR);
