@@ -17,6 +17,7 @@ namespace {
 constexpr std::size_t max_room_requests = 1024;
 constexpr std::size_t max_queued_peer_rpcs = 64;
 constexpr std::chrono::milliseconds peer_rpc_timeout{200};
+constexpr std::chrono::seconds peer_down_report_interval{10};
 constexpr std::size_t max_subscriptions = 64;
 constexpr std::size_t max_pending_sends = 64;
 constexpr std::size_t replay_chunk = 32;
@@ -457,6 +458,53 @@ void Room::run(std::stop_token stop) {
     close_sessions();
 }
 
+void Room::record_peer_result(const std::string& peer, const grpc::Status& result) {
+    enum class Report { none, unreachable, still_unreachable, reachable };
+    auto report = Report::none;
+    std::uint64_t failures = 0;
+    Raft::Time since{};
+    const auto now = Raft::Clock::now();
+    {
+        std::lock_guard lock(health_mutex_);
+        auto& health = health_[peer];
+        if (!result.ok()) {
+            ++health.failures;
+            if (!health.down) {
+                health.down = true;
+                health.since = health.last_report = now;
+                report = Report::unreachable;
+            } else if (now - health.last_report >= peer_down_report_interval) {
+                health.last_report = now;
+                report = Report::still_unreachable;
+            }
+        } else if (health.down) {
+            report = Report::reachable;
+        }
+        failures = health.failures;
+        since = health.since;
+        if (report == Report::reachable) {
+            health = {};
+        }
+    }
+    if (report == Report::none) {
+        return;
+    }
+    std::osyncstream log(std::clog);
+    log << "node=" << id_ << " room=" << room_id_ << " peer=" << peer;
+    if (report == Report::unreachable) {
+        log << " event=peer_unreachable rpc_error=" << result.error_code()
+            << " detail=" << result.error_message() << '\n';
+        return;
+    }
+    const auto down_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
+    if (report == Report::still_unreachable) {
+        log << " event=peer_still_unreachable failures=" << failures << " down_ms=" << down_ms
+            << " rpc_error=" << result.error_code() << '\n';
+    } else {
+        log << " event=peer_reachable failures=" << failures << " down_ms=" << down_ms << '\n';
+    }
+}
+
 void Room::send(std::stop_token stop) {
     while (!stop.stop_requested()) {
         OutboundRpc rpc{};
@@ -487,11 +535,7 @@ void Room::send(std::stop_token stop) {
                 reply = std::move(response);
             }
         }
-        if (!result.ok()) {
-            std::osyncstream(std::clog) << "node=" << id_ << " room=" << room_id_ << " peer=" << rpc.peer_id
-                                      << " rpc_error=" << result.error_code()
-                                      << " detail=" << result.error_message() << '\n';
-        }
+        record_peer_result(rpc.peer_id, result);
         {
             std::lock_guard lock(mutex_);
             if (stopping_) {

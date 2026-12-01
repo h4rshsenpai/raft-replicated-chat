@@ -60,11 +60,18 @@ private:
         std::function<void(std::exception_ptr)> reject;
         bool external = false;
     };
+    struct PeerHealth {
+        bool down = false;
+        std::uint64_t failures = 0;
+        Raft::Time since{};
+        Raft::Time last_report{};
+    };
 
     template <typename Function>
     auto call(Function function) -> std::invoke_result_t<Function, Raft&>;
     void run(std::stop_token stop);
     void send(std::stop_token stop);
+    void record_peer_result(const std::string& peer, const grpc::Status& result);
     void flush_outbound();
     void flush_proposals();
     void observe(const RaftStatus& before);
@@ -95,6 +102,9 @@ private:
     std::mutex outgoing_mutex_;
     std::condition_variable_any outgoing_;
     std::deque<OutboundRpc> requests_;
+    // Shared by both sender threads; logs reachability changes instead of every failed RPC.
+    std::mutex health_mutex_;
+    std::map<std::string, PeerHealth> health_;
     std::array<std::jthread, 2> senders_;
     std::jthread worker_;
 };
