@@ -1,26 +1,28 @@
 ---
-title: Local Correctness and Performance Results
-description: Batched vs. unbatched latency, throughput, and crash-recovery measurements on Ubuntu WSL2
+title: Correctness and Performance Results (RCE Cluster)
+description: Batched vs. unbatched latency, throughput, and crash-recovery measurements on IIIT RCE
 ---
 
 ## Environment and Workload
 
-Measured on 2026-12-01 using three `distchat_server` processes on one host under Ubuntu WSL2 (`6.18.58.1-microsoft-standard-WSL2`, GCC 15.2.0, CMake 4.2.3, Debug build, WSL 9p filesystem). These are single-host development measurements; multi-node RCE measurements have not yet been collected.
+Measured on 2026-12-01 on the **IIIT RCE cluster** (`GCC 13.2.1`, `CMake 3.20.3`, `gRPC 1.74.1`, Debug build) using `distchat_demo` across three server processes on one node, plus a 5-node Slurm allocation (`node01–node03` servers, `node06–node07` clients) for live cross-node chat and `Ctrl+C` failover.
 
-* **Cluster:** 1 room (`general`), 3 replicas, 2/3 majority required for commit
+* **Benchmark cluster:** 1 room (`general`), 3 replicas, 2/3 majority required for commit
 * **Workload:** 100 warm-up messages + 3,000 measured 128-byte messages (max 32 in-flight)
 * **Timing:** Monotonic client clock from `Write` to matching `Ack` / `Message`; nearest-rank percentiles
 
-## Latency and Throughput
+## Latency and Throughput (RCE `distchat_demo`)
 
 | Metric | Unbatched (`1` msg, `0 ms`) | Batched (`32` msgs, `5 ms`, `512 KiB`) |
 | :--- | :---: | :---: |
 | Successful messages | 3,000 | 3,000 |
 | Timeouts / Retries / Failures | 0 / 0 / 0 | 0 / 0 / 0 |
-| **ACK p50 / p95 / p99** | 58.210 / 104.064 / 110.394 ms | 14.293 / 15.924 / 16.583 ms |
-| **Delivery p50 / p95 / p99** | 58.250 / 104.128 / 110.435 ms | 16.753 / 18.753 / 19.590 ms |
-| **Throughput** | 299.840 msg/s | 1,723.387 msg/s (~5.75x) |
-| **Leader appends** (incl. warm-up/demo) | 3,104 | 104 (max batch: 32) |
+| **ACK p50 / p95 / p99** | 4.872 / 6.399 / 6.857 ms | 7.382 / 8.840 / 18.192 ms |
+| **Delivery p50 / p95 / p99** | 5.401 / 6.815 / 7.265 ms | 9.579 / 10.849 / 20.245 ms |
+| **Throughput** | 3,500.490 msg/s | 2,672.265 msg/s |
+| **Leader appends** (incl. warm-up/demo) | 3,104 | 102 (max batch: 32) |
+
+*(Note: On fast RCE local storage, batching cut leader `fsync` appends by ~30x (`3,104` → `102`), while the `5 ms` batching wait increased individual-message latency compared to unbatched.)*
 
 ## Crash Recovery Sample (`SIGKILL` on Owner)
 
@@ -28,16 +30,15 @@ Single-run phase breakdown from killing the owner (`t0`) to first recovery ACK (
 
 | Recovery Phase | Unbatched | Batched |
 | :--- | :---: | :---: |
-| Failure detection (`t1 - t0`) | 844.612 ms | 620.598 ms |
-| Election (`t2 - t1`) | 9.381 ms | 7.841 ms |
-| Activation `NOOP` & ready (`t3 - t2`) | 3.735 ms | 3.536 ms |
-| Client reconnect & recovery ACK (`t4 - t3`) | 36.345 ms | 17.522 ms |
-| **Total recovery (`t4 - t0`)** | **894.072 ms** | **649.497 ms** |
+| Failure detection (`t1 - t0`) | 730.492 ms | 656.723 ms |
+| Election (`t2 - t1`) | 3.728 ms | 3.490 ms |
+| Activation `NOOP` & ready (`t3 - t2`) | 1.215 ms | 1.198 ms |
+| Client reconnect & recovery ACK (`t4 - t3`) | 18.799 ms | 44.020 ms |
+| **Total recovery (`t4 - t0`)** | **754.233 ms** | **705.429 ms** |
 
-*(Variance between modes reflects randomized `600–1000 ms` election timeouts rather than batching.)*
+## 5-Node Live RCE Verification & Scope Limits
 
-## Verification & Scope Limits
-
-* **Automated suite:** All `39/39` `ctest` cases passed (WAL, Raft, chat state, client retry/gap, batched & unbatched cluster failover, and log verifier).
-* **Demo checks:** Both runs verified a dropped ACK retry, 2-message disconnect replay, `SIGKILL` owner failover, restarted-node catch-up, and `distchat_verify` agreement across all 3 WALs through `commit_index=3106` (3,104 messages + 2 activation `NOOP`s).
-* **Excluded / pending:** Multi-node RCE cluster benchmarks, authentication, GUI, dynamic room/cluster membership, log compaction, and automatic failback load balancing.
+* **5-node Slurm test (`node01–03` servers, `node06–07` clients):** Verified live 2-way chat (`seq 1–7`), `Ctrl+C` kill of leader `node01:5101`, automatic client failover to `node02:5102` in `1.5 s` (`receiving after #7`), and continued ordered delivery (`seq 8–9`) with zero gaps or duplicates.
+* **Demo checks:** Both `distchat_demo` runs verified a dropped ACK retry (`seq=3101`), 2-message disconnect replay, `SIGKILL` owner failover, restarted-node catch-up, and `distchat_verify` agreement across all 3 WALs (`committed_index=3106`, `verified_messages=3104`, `suffixes_equal=1`).
+* **Observation:** When running `distchat_client` under `srun` without `--pty`, `stdout` is block-buffered because `client.cpp` writes `\n` without `std::flush`; passing `srun --pty` flushes delivered chat lines immediately.
+* **Excluded:** Authentication, GUI, dynamic room/cluster membership, log compaction, and automatic failback load balancing.
