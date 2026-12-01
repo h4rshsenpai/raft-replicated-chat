@@ -48,6 +48,9 @@ Targeted test suites (`39` tests total):
 ```bash
 ctest --test-dir build -R '^wal[.]' --output-on-failure
 ctest --test-dir build -R '^raft[.]' --output-on-failure
+ctest --test-dir build -R '^chat[.]' --output-on-failure
+ctest --test-dir build -R '^client[.]' --output-on-failure
+ctest --test-dir build -R '^verification[.]' --output-on-failure
 ctest --test-dir build -R '^cluster[.]' --output-on-failure
 ctest --test-dir build -R '^demo[.]' --output-on-failure
 ```
@@ -72,8 +75,11 @@ Custom cluster, rooms, and batching (pass identical `--peer` and `--room` flags 
 
 - `--batch-size` (`1–32`, default `32`) and `--batch-wait-ms` (`0–100`, default `5`); use `--batch-size 1 --batch-wait-ms 0` to disable batching.
 - `--listen host:port` overrides the local bind address separately from `--peer`.
+- `--event-log file` appends machine-readable `key=value` events (the console output is for people only).
 
 ## Run Clients
+
+The room defaults to `general`. `--client-id` is optional; if omitted, a random UUID is used.
 
 ```bash
 ./build/distchat_client --client-id alice
@@ -90,8 +96,16 @@ Interactive commands: `/retry` (resend pending IDs), `/disconnect` (reconnect fr
 
 ## Demo Benchmarks and Log Verification
 
-Run unbatched vs. batched latency, throughput, and crash-recovery benchmarks:
+Run unbatched vs. batched latency, throughput, and crash-recovery benchmarks. The demo starts its own three servers on temporary ports, and `--output` must be a directory that does not exist yet (remove old results before rerunning):
 ```bash
 ./build/distchat_demo --server ./build/distchat_server --output build/results/unbatched --batch-size 1 --batch-wait-ms 0
 ./build/distchat_demo --server ./build/distchat_server --output build/results/batched --batch-size 32 --batch-wait-ms 5
 ```
+
+Other demo options: `--messages` (default `3000`), `--warmup` (`100`), `--window` (`1–32`, default `32`), `--payload-bytes` (`128`).
+
+To check committed WAL prefixes yourself, stop writes, note a commit index that every replica has applied, then stop the servers (or copy their WALs) and run the read-only verifier on two or three replicas:
+```bash
+./build/distchat_verify --room general --commit-index N data/a/general.wal data/b/general.wal data/c/general.wal
+```
+WAL length alone is not evidence of commitment.
