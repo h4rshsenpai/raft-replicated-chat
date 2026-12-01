@@ -25,12 +25,13 @@ void ChatHistory::synchronize(std::span<const v1::LogEntry> entries, std::uint64
     pending_.clear();
     for (auto index = commit_index; index < entries.size(); ++index) {
         const auto& entry = entries[index];
-        if (entry.kind() == v1::LogEntry::MESSAGE) {
-            const auto& message = entry.message();
-            const Key key{message.client_id(), message.message_id()};
-            if (committed_.contains(key) || !pending_.emplace(key, index + 1).second) {
-                throw std::runtime_error("Logical chat log contains a duplicate retry ID");
-            }
+        if (entry.kind() != v1::LogEntry::MESSAGE) {
+            continue;
+        }
+        const auto& message = entry.message();
+        const Key key{message.client_id(), message.message_id()};
+        if (committed_.contains(key) || !pending_.emplace(key, index + 1).second) {
+            throw std::runtime_error("Logical chat log contains a duplicate retry ID");
         }
     }
 }

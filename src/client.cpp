@@ -70,8 +70,10 @@ std::string cause(const grpc::Status& status) {
     const auto& detail = status.error_message();
     const auto separator = detail.rfind(": ");
     const auto text = separator == std::string::npos ? detail : detail.substr(separator + 2);
-    return text.empty() ? code_name(status.error_code())
-                        : text + " (" + code_name(status.error_code()) + ")";
+    if (text.empty()) {
+        return code_name(status.error_code());
+    }
+    return text + " (" + code_name(status.error_code()) + ")";
 }
 
 struct CancelCall {
@@ -166,9 +168,12 @@ std::string Client::send(std::string payload) {
 void Client::retry() {
     {
         std::lock_guard lock(mutex_);
-        report(ClientLog::Symbol::info, pending_.empty()
-            ? std::string("/retry: nothing pending")
-            : "/retry: resending " + plural(pending_.size(), "pending message") + " with original IDs");
+        if (pending_.empty()) {
+            report(ClientLog::Symbol::info, "/retry: nothing pending");
+        } else {
+            report(ClientLog::Symbol::info,
+                   "/retry: resending " + plural(pending_.size(), "pending message") + " with original IDs");
+        }
         for (auto& pending : pending_) {
             pending.sent = {};
         }
@@ -448,8 +453,11 @@ bool Client::receive(const v1::ServerEvent& event) {
                 text += " after " + seconds_text(Clock::now() - *outage_start_);
             }
             text += "; receiving after #" + std::to_string(cursor_);
-            text += pending_.empty() ? std::string("; nothing pending")
-                : "; resending " + plural(pending_.size(), "pending message") + " (same IDs)";
+            if (pending_.empty()) {
+                text += "; nothing pending";
+            } else {
+                text += "; resending " + plural(pending_.size(), "pending message") + " (same IDs)";
+            }
             report(ClientLog::Symbol::success, text);
             outage_start_.reset();
             outage_attempts_ = 0;

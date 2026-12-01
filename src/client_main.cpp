@@ -138,7 +138,10 @@ int main(int argc, char** argv) {
         config.color = distchat::stderr_is_terminal();
         std::string servers;
         for (const auto& server : config.servers) {
-            servers += (servers.empty() ? "" : ", ") + server;
+            if (!servers.empty()) {
+                servers += ", ";
+            }
+            servers += server;
         }
         const auto room = config.room;
         const distchat::ClientLog log(std::cerr, config.color);
