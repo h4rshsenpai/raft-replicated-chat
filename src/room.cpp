@@ -55,10 +55,19 @@ std::string range(std::uint64_t first, std::uint64_t last) {
 }
 
 std::string seconds(Raft::Clock::duration duration) {
-    std::ostringstream text;
-    text << std::fixed << std::setprecision(1)
-         << std::chrono::duration<double>(duration).count() << " s";
-    return text.str();
+    return seconds_text(duration);
+}
+
+RoleBadge badge(Role role, bool ready) {
+    switch (role) {
+    case Role::leader:
+        return ready ? RoleBadge{"LEADER*", Tone::good} : RoleBadge{"LEADER", Tone::warn};
+    case Role::candidate:
+        return {"CANDIDATE", Tone::accent};
+    case Role::follower:
+        break;
+    }
+    return {"FOLLOWER", Tone::info};
 }
 
 // Messages vs NOOPs among log entries (first, last], 1-based log indices.
@@ -456,7 +465,7 @@ void Room::fail(std::exception_ptr error, const char* description) {
 }
 
 void Room::say(std::string_view text, Tone tone) const {
-    log_.room(room_id_, view_term_.load(), view_role_.load(), view_ready_.load(), text, tone);
+    log_.room(room_id_, view_term_.load(), badge(view_role_.load(), view_ready_.load()), text, tone);
 }
 
 void Room::publish_view() {

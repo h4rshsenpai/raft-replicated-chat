@@ -38,6 +38,42 @@ std::string uuid() {
     return text.str();
 }
 
+std::string short_id(const std::string& id) {
+    return id.substr(0, 8);
+}
+
+std::string preview(const std::string& payload) {
+    constexpr std::size_t limit = 32;
+    return '"' + (payload.size() <= limit ? payload : payload.substr(0, limit) + "...") + '"';
+}
+
+std::string plural(std::size_t count, std::string_view noun) {
+    return std::to_string(count) + ' ' + std::string(noun) + (count == 1 ? "" : "s");
+}
+
+const char* code_name(grpc::StatusCode code) {
+    switch (code) {
+    case grpc::StatusCode::OK: return "OK";
+    case grpc::StatusCode::CANCELLED: return "CANCELLED";
+    case grpc::StatusCode::DEADLINE_EXCEEDED: return "DEADLINE_EXCEEDED";
+    case grpc::StatusCode::NOT_FOUND: return "NOT_FOUND";
+    case grpc::StatusCode::INVALID_ARGUMENT: return "INVALID_ARGUMENT";
+    case grpc::StatusCode::RESOURCE_EXHAUSTED: return "RESOURCE_EXHAUSTED";
+    case grpc::StatusCode::UNAVAILABLE: return "UNAVAILABLE";
+    case grpc::StatusCode::INTERNAL: return "INTERNAL";
+    default: return "gRPC error";
+    }
+}
+
+// gRPC details are long chains; the last clause names the actual cause.
+std::string cause(const grpc::Status& status) {
+    const auto& detail = status.error_message();
+    const auto separator = detail.rfind(": ");
+    const auto text = separator == std::string::npos ? detail : detail.substr(separator + 2);
+    return text.empty() ? code_name(status.error_code())
+                        : text + " (" + code_name(status.error_code()) + ")";
+}
+
 struct CancelCall {
     std::shared_ptr<grpc::ClientContext> context;
     ~CancelCall() { context->TryCancel(); }
@@ -46,7 +82,8 @@ struct CancelCall {
 }
 
 Client::Client(ClientConfig config, std::ostream& output, std::ostream& diagnostics)
-    : config_(std::move(config)), output_(output), diagnostics_(diagnostics) {
+    : config_(std::move(config)), output_(output), diagnostics_(diagnostics),
+      log_(diagnostics, config_.color) {
     if (config_.client_id.empty()) {
         config_.client_id = uuid();
     }
@@ -74,14 +111,33 @@ Client::~Client() {
     stop();
 }
 
-void Client::report(const std::string& message) {
-    std::osyncstream(diagnostics_) << message << '\n';
+void Client::report(ClientLog::Symbol symbol, const std::string& message) const {
+    log_.status(symbol, message);
 }
 
 void Client::fail(const char* description) {
     failed_.store(true);
-    report(std::string("client_error: ") + description);
+    report(ClientLog::Symbol::rejected, std::string("client error: ") + description +
+           "; pending messages have an unknown outcome");
     changed_.notify_all();
+}
+
+// Called after each failed discovery round: one line when the outage starts,
+// then a summary every 10 seconds until an owner is connected again.
+void Client::report_outage(const std::string& summary) {
+    const auto now = Clock::now();
+    ++outage_attempts_;
+    if (!outage_start_) {
+        outage_start_ = now;
+    }
+    if (outage_attempts_ == 1) {
+        last_outage_report_ = now;
+        report(ClientLog::Symbol::waiting, "looking for room owner: " + summary);
+    } else if (now - last_outage_report_ >= std::chrono::seconds(10)) {
+        last_outage_report_ = now;
+        report(ClientLog::Symbol::waiting, "still looking after " + seconds_text(now - *outage_start_) +
+               " (" + plural(outage_attempts_, "attempt") + "): " + summary);
+    }
 }
 
 std::string Client::send(std::string payload) {
@@ -97,6 +153,10 @@ std::string Client::send(std::string payload) {
         if (pending_.size() >= outbox_capacity) {
             throw std::overflow_error("Client outbox is full; wait for ACKs before sending more");
         }
+        if (!ready_) {
+            report(ClientLog::Symbol::waiting, "queued " + preview(payload) + " (msg " + short_id(id) +
+                   "); not connected yet, will send when an owner is found");
+        }
         pending_.push_back({id, std::move(payload), {}});
     }
     changed_.notify_all();
@@ -106,6 +166,9 @@ std::string Client::send(std::string payload) {
 void Client::retry() {
     {
         std::lock_guard lock(mutex_);
+        report(ClientLog::Symbol::info, pending_.empty()
+            ? std::string("/retry: nothing pending")
+            : "/retry: resending " + plural(pending_.size(), "pending message") + " with original IDs");
         for (auto& pending : pending_) {
             pending.sent = {};
         }
@@ -118,11 +181,13 @@ void Client::disconnect() {
     {
         std::lock_guard lock(mutex_);
         context = active_;
+        disconnect_requested_ = context != nullptr;
     }
-    report("disconnect_requested; retaining cursor and pending IDs");
-    if (context) {
-        context->TryCancel();
+    if (!context) {
+        report(ClientLog::Symbol::info, "/disconnect: not connected; nothing to drop");
+        return;
     }
+    context->TryCancel();
 }
 
 void Client::stop() {
@@ -149,6 +214,11 @@ std::uint64_t Client::cursor() const {
     return cursor_;
 }
 
+std::size_t Client::pending() const {
+    std::lock_guard lock(mutex_);
+    return pending_.size();
+}
+
 bool Client::wait_for_idle(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
     changed_.wait_for(lock, timeout, [this] {
@@ -159,7 +229,8 @@ bool Client::wait_for_idle(std::chrono::milliseconds timeout) {
 
 std::optional<std::size_t> Client::discover(std::stop_token stop) {
     const auto start = preferred_;
-    std::string last_error = "No replica reports a ready owner";
+    std::string last_error;
+    std::size_t reachable = 0;
     for (std::size_t offset = 0; offset < stubs_.size(); ++offset) {
         if (stop.stop_requested()) {
             return std::nullopt;
@@ -176,9 +247,10 @@ std::optional<std::size_t> Client::discover(std::stop_token stop) {
             throw std::runtime_error("Unknown room: " + config_.room);
         }
         if (!status.ok()) {
-            last_error = config_.servers[index] + ": " + status.error_message();
+            last_error = config_.servers[index] + " " + cause(status);
             continue;
         }
+        ++reachable;
         if (info.room_id() != config_.room) {
             throw std::runtime_error("Discovery returned a different room");
         }
@@ -192,7 +264,10 @@ std::optional<std::size_t> Client::discover(std::stop_token stop) {
         }
     }
     if (!stop.stop_requested()) {
-        report("owner_unavailable: " + last_error + "; retrying");
+        report_outage(reachable == 0
+            ? "no server reachable (last: " + last_error + ")"
+            : std::to_string(reachable) + " of " + std::to_string(stubs_.size()) +
+                  " servers reachable, none is a ready owner (election in progress or no majority)");
     }
     return std::nullopt;
 }
@@ -234,10 +309,14 @@ bool Client::connect(std::size_t server, std::stop_token stop) {
             pending.sent = {};
         }
     }
+    close_reason_.clear();
     auto stream = stubs_[server]->Chat(context.get());
+    std::atomic<bool> ready_timeout{false};
     std::jthread writer([&](std::stop_token stop) {
         try {
-            write(*stream, context, stop);
+            if (!write(*stream, context, stop)) {
+                ready_timeout.store(true);
+            }
         } catch (const std::exception& error) {
             fail(error.what());
             context->TryCancel();
@@ -245,31 +324,59 @@ bool Client::connect(std::size_t server, std::stop_token stop) {
     });
     CancelCall cancel{context};
     v1::ServerEvent event;
+    bool client_ended = false;
     while (stream->Read(&event)) {
         if (!receive(event)) {
+            client_ended = true;
             break;
         }
     }
-    context->TryCancel();
+    // When the server or network ended the call, its status is already final:
+    // collect it before cancelling so the reported reason is the real one.
+    if (client_ended) {
+        context->TryCancel();
+    }
     writer.request_stop();
     changed_.notify_all();
     writer.join();
     const auto status = stream->Finish();
     bool was_ready = false;
+    bool requested = false;
+    std::size_t pending = 0;
+    std::uint64_t resume = 0;
     {
         std::lock_guard lock(mutex_);
         was_ready = ready_;
         ready_ = false;
         active_.reset();
+        requested = std::exchange(disconnect_requested_, false);
+        pending = pending_.size();
+        resume = cursor_;
     }
-    if (!stop.stop_requested()) {
-        report("stream_closed: " + std::to_string(status.error_code()) + " " +
-               status.error_message() + "; retrying with saved cursor and IDs");
+    if (stop.stop_requested() || failed()) {
+        return was_ready;
+    }
+    const auto& address = config_.servers[server];
+    const auto waiting = pending == 0 ? std::string() : "; " + plural(pending, "message") + " pending";
+    if (requested) {
+        report(ClientLog::Symbol::info, "/disconnect: dropped stream to " + address +
+               "; will resume after #" + std::to_string(resume) + waiting);
+    } else if (!close_reason_.empty()) {
+        report(ClientLog::Symbol::problem, close_reason_ + waiting);
+    } else if (ready_timeout.load()) {
+        report(ClientLog::Symbol::problem, address + " did not confirm it owns the room within 2 s; "
+               "looking again" + waiting);
+    } else {
+        report(ClientLog::Symbol::problem, "lost owner " + address + ": " + cause(status) + waiting);
+    }
+    if (!outage_start_) {
+        outage_start_ = Clock::now();
+        outage_attempts_ = 0;
     }
     return was_ready;
 }
 
-void Client::write(grpc::ClientReaderWriter<v1::ClientEvent, v1::ServerEvent>& stream,
+bool Client::write(grpc::ClientReaderWriter<v1::ClientEvent, v1::ServerEvent>& stream,
                    const std::shared_ptr<grpc::ClientContext>& context, std::stop_token stop) {
     v1::ClientEvent open;
     open.mutable_open()->set_room_id(config_.room);
@@ -277,14 +384,15 @@ void Client::write(grpc::ClientReaderWriter<v1::ClientEvent, v1::ServerEvent>& s
     open.mutable_open()->set_after_seq(cursor());
     if (!stream.Write(open)) {
         context->TryCancel();
-        return;
+        return true;
     }
     {
         std::unique_lock lock(mutex_);
         changed_.wait_for(lock, stop, retry_delay, [this] { return ready_ || stopping_ || failed(); });
         if (!ready_ || stopping_ || failed() || stop.stop_requested()) {
+            const bool timed_out = !ready_ && !stopping_ && !failed() && !stop.stop_requested();
             context->TryCancel();
-            return;
+            return !timed_out;
         }
     }
     while (!stop.stop_requested()) {
@@ -292,12 +400,17 @@ void Client::write(grpc::ClientReaderWriter<v1::ClientEvent, v1::ServerEvent>& s
         {
             std::unique_lock lock(mutex_);
             if (stopping_ || failed()) {
-                return;
+                return true;
             }
             const auto now = Clock::now();
             auto next = Clock::time_point::max();
             for (auto& pending : pending_) {
                 if (pending.sent == Clock::time_point{} || now - pending.sent >= retry_delay) {
+                    if (pending.sent != Clock::time_point{} && !pending.resent) {
+                        pending.resent = true;
+                        report(ClientLog::Symbol::waiting, "no ACK for msg " + short_id(pending.id) +
+                               " after 2 s; resending with the same ID (server deduplicates)");
+                    }
                     event.mutable_send()->set_message_id(pending.id);
                     event.mutable_send()->set_payload(pending.payload);
                     pending.sent = now;
@@ -315,9 +428,10 @@ void Client::write(grpc::ClientReaderWriter<v1::ClientEvent, v1::ServerEvent>& s
         }
         if (!stream.Write(event)) {
             context->TryCancel();
-            return;
+            return true;
         }
     }
+    return true;
 }
 
 bool Client::receive(const v1::ServerEvent& event) {
@@ -328,8 +442,18 @@ bool Client::receive(const v1::ServerEvent& event) {
             throw std::runtime_error("Invalid Ready event");
         }
         ready_ = true;
-        report("owner_ready: room=" + config_.room + " server=" + config_.servers[server_] +
-               " cursor=" + std::to_string(cursor_) + " pending=" + std::to_string(pending_.size()));
+        {
+            std::string text = "connected to room owner " + config_.servers[server_];
+            if (outage_start_) {
+                text += " after " + seconds_text(Clock::now() - *outage_start_);
+            }
+            text += "; receiving after #" + std::to_string(cursor_);
+            text += pending_.empty() ? std::string("; nothing pending")
+                : "; resending " + plural(pending_.size(), "pending message") + " (same IDs)";
+            report(ClientLog::Symbol::success, text);
+            outage_start_.reset();
+            outage_attempts_ = 0;
+        }
         changed_.notify_all();
         return true;
     case v1::ServerEvent::kMessage: {
@@ -345,7 +469,8 @@ bool Client::receive(const v1::ServerEvent& event) {
             return true;
         }
         if (message.room_seq() - cursor_ != 1) {
-            report("delivery_gap; reconnecting from sequence " + std::to_string(cursor_));
+            close_reason_ = "gap: received #" + std::to_string(message.room_seq()) + " after #" +
+                std::to_string(cursor_) + "; reconnecting to replay from #" + std::to_string(cursor_);
             return false;
         }
         std::osyncstream output(output_);
@@ -377,7 +502,9 @@ bool Client::receive(const v1::ServerEvent& event) {
         acknowledged_.emplace(ack.message_id(), ack.room_seq());
         pending_.erase(it);
         last_ack_ = std::max(last_ack_, ack.room_seq());
-        report("ack id=" + ack.message_id() + " seq=" + std::to_string(ack.room_seq()));
+        report(ClientLog::Symbol::success, "#" + std::to_string(ack.room_seq()) +
+               " committed on a majority (ack id=" + ack.message_id() + " seq=" +
+               std::to_string(ack.room_seq()) + ")");
         changed_.notify_all();
         return true;
     }
@@ -387,17 +514,26 @@ bool Client::receive(const v1::ServerEvent& event) {
         if (hint != config_.servers.end()) {
             preferred_ = static_cast<std::size_t>(hint - config_.servers.begin());
         }
+        const auto& leader = event.redirect().leader_address();
+        close_reason_ = config_.servers[server_] + " is not the room owner (ownership changed); " +
+            (leader.empty() ? std::string("no new owner known yet") : "following hint " + leader);
         return false;
     }
-    case v1::ServerEvent::kError:
-        report("server_error: " + event.error().description());
-        if (event.error().code() == v1::Error::RESOURCE_EXHAUSTED) {
+    case v1::ServerEvent::kError: {
+        const auto& error = event.error();
+        const auto about = error.message_id().empty() ? std::string()
+                                                      : " msg " + short_id(error.message_id());
+        if (error.code() == v1::Error::RESOURCE_EXHAUSTED) {
+            report(ClientLog::Symbol::problem, "server busy" + about + ": " + error.description());
             return ready_;
         }
-        if (event.error().code() == v1::Error::NOT_READY) {
+        if (error.code() == v1::Error::NOT_READY) {
+            close_reason_ = config_.servers[server_] + " is not ready to own the room: " +
+                error.description();
             return false;
         }
-        throw std::runtime_error("Server rejected request: " + event.error().description());
+        throw std::runtime_error("server rejected" + about + ": " + error.description());
+    }
     default:
         throw std::runtime_error("Server sent an empty or unknown event");
     }

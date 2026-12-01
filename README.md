@@ -298,10 +298,33 @@ that vanished without closing the connection (power loss, network partition,
 stopped process). The client then rediscovers the owner, retaining its cursor
 and pending sends. Servers accept these pings from clients.
 
-While no ready owner is reachable the client prints `owner_unavailable` and keeps
-retrying. Every accepted stream prints `owner_ready` with the room, server
-address, cursor, and number of pending sends, so a recovered room is visible
-without sending a message.
+#### Reading the client console
+
+Chat lines (`[sequence] client: payload`) go to stdout and nothing else does, so
+`2>/dev/null` leaves a clean transcript. Status goes to stderr as
+`time symbol text`, where `*` is information, `+` success, `!` a problem,
+`~` waiting, and `x` a rejection:
+
+```text
+18:49:10.623 + connected to room owner 127.0.0.1:52653; receiving after #0; nothing pending
+18:49:11.559 + #1 committed on a majority (ack id=8da56a4a-80cc-4ffd-9383-01fda2ddcee3 seq=1)
+18:49:19.560 ! lost owner 127.0.0.1:52653: keepalive watchdog timeout (UNAVAILABLE)
+18:49:20.196 + connected to room owner 127.0.0.1:52652 after 0.6 s; receiving after #1; nothing pending
+18:49:46.570 ~ looking for room owner: 1 of 3 servers reachable, none is a ready owner (election in progress or no majority)
+18:49:47.562 ~ queued "while-no-majority" (msg 6c2bf7c8); not connected yet, will send when an owner is found
+18:49:57.156 ~ still looking after 11.6 s (6 attempts): 1 of 3 servers reachable, none is a ready owner (election in progress or no majority)
+18:49:59.420 + connected to room owner 127.0.0.1:52652 after 13.9 s; receiving after #2; resending 1 pending message (same IDs)
+```
+
+* A lost connection names the real cause: the owner stepped down or redirected,
+  the connection dropped, keepalive timed out, or a sequence gap forced a replay.
+* While no owner is available the client prints one line, then a summary every
+  10 seconds that says whether servers are down or reachable without a ready
+  owner. The next `connected` line confirms the room works again and how long
+  the outage lasted.
+* Messages typed while disconnected print `queued`; the first automatic resend
+  of a message after 2 seconds without an ACK is reported once.
+* Colour is used only when stderr is a terminal.
 
 Client cursors and outboxes are in memory, not saved across client process
 restarts. There is no durable client outbox in this milestone.
