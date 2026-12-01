@@ -1,10 +1,9 @@
 #include "batch_options.h"
 #include "chat.grpc.pb.h"
 #include "chat_limits.h"
-#include "channel.h"
 #include "cli.h"
 #include "log_verifier.h"
-#include "process.h"
+#include "harness.h"
 
 #include <algorithm>
 #include <fstream>
@@ -95,27 +94,10 @@ Sample& add(Oracle& oracle, const std::string& id, const std::string& payload, b
     return sample;
 }
 
-class Probe {
+class Probe : public ChatStream {
 public:
     Probe(const std::string& address, Oracle& oracle, std::uint64_t cursor)
-        : oracle_(oracle), stub_(v1::ChatService::NewStub(make_channel(address))), cursor(cursor) {
-        context_.set_deadline(std::chrono::system_clock::now() + 300s);
-        stream_ = stub_->Chat(&context_);
-        v1::ClientEvent event;
-        event.mutable_open()->set_room_id("general");
-        event.mutable_open()->set_client_id("demo");
-        event.mutable_open()->set_after_seq(cursor);
-        ensure(stream_->Write(event), "Demo could not write Open");
-        v1::ServerEvent ready;
-        ensure(stream_->Read(&ready) && ready.has_ready() && ready.ready().room_id() == "general",
-               "Demo owner rejected Open");
-    }
-    ~Probe() {
-        context_.TryCancel();
-        stream_->Finish();
-    }
-    Probe(const Probe&) = delete;
-    Probe& operator=(const Probe&) = delete;
+        : ChatStream(address, "general", "demo", cursor, 300s), oracle_(oracle), cursor(cursor) {}
 
     bool attempt(const std::string& id) {
         auto& sample = oracle_.at(id);
@@ -123,10 +105,7 @@ public:
             sample.sent = timestamp();
         }
         ++sample.attempts;
-        v1::ClientEvent event;
-        event.mutable_send()->set_message_id(id);
-        event.mutable_send()->set_payload(sample.message.payload());
-        return stream_->Write(event);
+        return write_send(id, sample.message.payload());
     }
 
     void send(const std::string& id) {
@@ -135,7 +114,7 @@ public:
 
     void next() {
         v1::ServerEvent event;
-        ensure(stream_->Read(&event), "Demo stream ended before expected ACK/delivery");
+        ensure(read(event), "Demo stream ended before expected ACK/delivery");
         const auto now = timestamp();
         if (event.has_ack()) {
             auto& sample = oracle_.at(event.ack().message_id());
@@ -172,91 +151,9 @@ public:
 
 private:
     Oracle& oracle_;
-    std::unique_ptr<v1::ChatService::Stub> stub_;
-    grpc::ClientContext context_;
-    std::unique_ptr<grpc::ClientReaderWriter<v1::ClientEvent, v1::ServerEvent>> stream_;
 public:
     std::uint64_t cursor;
     std::string discard_ack;
-};
-
-struct LocalCluster {
-    explicit LocalCluster(const Config& config) : config(config), addresses(allocate_addresses()) {
-        ensure(std::filesystem::create_directories(config.output), "Output directory must not already exist");
-        for (std::size_t i = 0; i < 3; ++i) {
-            std::filesystem::create_directory(config.output / ids[i]);
-            stubs[i] = v1::ChatService::NewStub(make_channel(addresses[i]));
-            start(i);
-        }
-    }
-    void start(std::size_t index) {
-        std::vector<std::string> arguments{config.server, "--id", ids[index], "--room", "general",
-            "--data-dir", (config.output / ids[index]).string(),
-            "--event-log", (config.output / (ids[index] + ".events")).string(), "--batch-size",
-            std::to_string(config.batching.max_messages), "--batch-wait-ms",
-            std::to_string(config.batching.max_wait.count())};
-        for (std::size_t i = 0; i < 3; ++i) {
-            arguments.insert(arguments.end(), {"--peer", ids[i] + "=" + addresses[i]});
-        }
-        processes[index].start(std::move(arguments), config.output / (ids[index] + ".log"));
-    }
-    std::optional<v1::RoomInfo> info(std::size_t index) {
-        if (!processes[index].running()) {
-            return std::nullopt;
-        }
-        grpc::ClientContext context;
-        context.set_deadline(std::chrono::system_clock::now() + 200ms);
-        v1::RoomRequest request;
-        request.set_room_id("general");
-        v1::RoomInfo response;
-        const auto status = stubs[index]->GetRoomInfo(&context, request, &response);
-        if (!status.ok()) {
-            ++discovery_errors;
-            return std::nullopt;
-        }
-        return response;
-    }
-    std::size_t owner() {
-        std::size_t result = 0;
-        wait_for([&] {
-            for (std::size_t i = 0; i < 3; ++i) {
-                const auto state = info(i);
-                if (state && state->ready()) {
-                    result = i;
-                    return true;
-                }
-            }
-            return false;
-        }, "No ready demo owner; inspect server logs");
-        return result;
-    }
-    v1::RoomInfo converge(std::uint64_t sequence) {
-        v1::RoomInfo result;
-        wait_for([&] {
-            std::array<std::optional<v1::RoomInfo>, 3> states;
-            unsigned ready = 0;
-            for (std::size_t i = 0; i < 3; ++i) {
-                states[i] = info(i);
-                if (!states[i] || states[i]->last_committed_room_seq() != sequence) {
-                    return false;
-                }
-                if (states[i]->ready()) {
-                    ++ready;
-                    result = *states[i];
-                }
-            }
-            return ready == 1 && std::all_of(states.begin(), states.end(), [&](const auto& state) {
-                return state->term() == result.term() && state->commit_index() == result.commit_index();
-            });
-        }, "Demo replicas did not converge; inspect server logs");
-        return result;
-    }
-    const Config& config;
-    const std::array<std::string, 3> ids{"a", "b", "c"};
-    std::array<std::string, 3> addresses;
-    std::array<std::unique_ptr<v1::ChatService::Stub>, 3> stubs;
-    std::array<Process, 3> processes;
-    unsigned discovery_errors = 0;
 };
 
 std::map<std::string, std::string> fields(const std::string& line) {
@@ -285,7 +182,14 @@ double percentile(std::vector<double> values, std::size_t percent) {
 }
 
 void run(const Config& config) {
-    LocalCluster cluster(config);
+    ensure(std::filesystem::create_directories(config.output), "Output directory must not already exist");
+    LocalCluster cluster({config.server, config.output,
+                          {"--room", "general", "--batch-size", std::to_string(config.batching.max_messages),
+                           "--batch-wait-ms", std::to_string(config.batching.max_wait.count())},
+                          true});
+    for (std::size_t i = 0; i < cluster.ids.size(); ++i) {
+        cluster.start(i);
+    }
     cluster.converge(0);
     Oracle oracle;
     auto probe = std::make_unique<Probe>(cluster.addresses[cluster.owner()], oracle, 0);

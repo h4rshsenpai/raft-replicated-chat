@@ -9,9 +9,10 @@ namespace {
 
 using namespace distchat;
 using namespace distchat::test;
+using namespace std;
 
 void recovery_and_commit() {
-    const std::array entries{noop(1, 1), message(2, 1, 1, "first"),
+    const array entries{noop(1, 1), message(2, 1, 1, "first"),
                              message(3, 1, 2, "second")};
     ChatHistory history;
     history.synchronize(entries, 0);
