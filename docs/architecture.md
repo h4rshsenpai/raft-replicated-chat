@@ -340,8 +340,9 @@ client's processed cursor.
 
 The terminal client keeps at most 64 pending sends and ignores already processed
 sequences. A sequence gap causes reconnection without advancing its cursor.
-Its stream has a 30-second deadline to bound synchronous I/O; automatic stream
-renewal retains both pending IDs and the cursor. An ACK removes a pending send
+Its stream has no deadline; HTTP/2 keepalive (5-second pings, 3-second timeout)
+ends a blocked synchronous read when the server stops responding, and
+reconnection retains both pending IDs and the cursor. An ACK removes a pending send
 but does not display it. Normal exit waits for both ACKs and corresponding
 Message delivery.
 

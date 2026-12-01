@@ -191,7 +191,8 @@ struct LocalCluster {
     }
     void start(std::size_t index) {
         std::vector<std::string> arguments{config.server, "--id", ids[index], "--room", "general",
-            "--data-dir", (config.output / ids[index]).string(), "--batch-size",
+            "--data-dir", (config.output / ids[index]).string(),
+            "--event-log", (config.output / (ids[index] + ".events")).string(), "--batch-size",
             std::to_string(config.batching.max_messages), "--batch-wait-ms",
             std::to_string(config.batching.max_wait.count())};
         for (std::size_t i = 0; i < 3; ++i) {
@@ -377,8 +378,8 @@ void run(const Config& config) {
     auto transitions = output_file(config.output / "recovery-events.csv");
     transitions << "node,term,role,ready,monotonic_ns\n";
     for (const auto& id : cluster.ids) {
-        std::ifstream input(config.output / (id + ".log"));
-        ensure(input.good(), "Cannot read demo server log");
+        std::ifstream input(config.output / (id + ".events"));
+        ensure(input.good(), "Cannot read demo server event log");
         std::string line;
         while (std::getline(input, line)) {
             const auto event = fields(line);

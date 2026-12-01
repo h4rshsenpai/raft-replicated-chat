@@ -49,7 +49,8 @@ distchat::ClientConfig parse(int argc, char** argv) {
     return config;
 }
 
-bool process_line(std::string line, distchat::Client& client, bool& rejected) {
+bool process_line(std::string line, distchat::Client& client, const distchat::ClientLog& log,
+                  bool& rejected) {
     if (!line.empty() && line.back() == '\r') {
         line.pop_back();
     }
@@ -64,17 +65,17 @@ bool process_line(std::string line, distchat::Client& client, bool& rejected) {
         try {
             client.send(std::move(line));
         } catch (const std::invalid_argument& error) {
-            std::osyncstream(std::cerr) << "input_error: " << error.what() << '\n';
+            log.status(distchat::ClientLog::Symbol::rejected, std::string("not sent: ") + error.what());
             rejected = true;
         } catch (const std::overflow_error& error) {
-            std::osyncstream(std::cerr) << "input_error: " << error.what() << '\n';
+            log.status(distchat::ClientLog::Symbol::rejected, std::string("not sent: ") + error.what());
             rejected = true;
         }
     }
     return true;
 }
 
-bool read_input(distchat::Client& client) {
+bool read_input(distchat::Client& client, const distchat::ClientLog& log) {
     bool rejected = false;
     std::string buffered;
     std::array<char, 4096> bytes{};
@@ -102,14 +103,14 @@ bool read_input(distchat::Client& client) {
         }
         if (count == 0) {
             if (!buffered.empty()) {
-                process_line(std::move(buffered), client, rejected);
+                process_line(std::move(buffered), client, log, rejected);
             }
             break;
         }
         buffered.append(bytes.data(), static_cast<std::size_t>(count));
         std::size_t end = 0;
         while ((end = buffered.find('\n')) != std::string::npos) {
-            if (!process_line(buffered.substr(0, end), client, rejected)) {
+            if (!process_line(buffered.substr(0, end), client, log, rejected)) {
                 return rejected;
             }
             buffered.erase(0, end + 1);
@@ -133,21 +134,39 @@ int main(int argc, char** argv) {
     try {
         std::signal(SIGINT, stop_client);
         std::signal(SIGTERM, stop_client);
-        distchat::Client client(parse(argc, argv), std::cout, std::cerr);
-        std::osyncstream(std::cerr) << "client=" << client.client_id()
-                                   << " Commands: /retry /disconnect /quit\n";
-        const bool rejected = read_input(client);
+        auto config = parse(argc, argv);
+        config.color = distchat::stderr_is_terminal();
+        std::string servers;
+        for (const auto& server : config.servers) {
+            servers += (servers.empty() ? "" : ", ") + server;
+        }
+        const auto room = config.room;
+        const distchat::ClientLog log(std::cerr, config.color);
+        distchat::Client client(std::move(config), std::cout, std::cerr);
+        using Symbol = distchat::ClientLog::Symbol;
+        log.status(Symbol::info, client.client_id() + " in room " + room + "; servers " + servers);
+        log.status(Symbol::info, "type a line to send; /retry resends pending, /disconnect reconnects, "
+                                 "/quit exits");
+        const bool rejected = read_input(client, log);
+        const auto pending = client.pending();
+        if (!stopping && pending > 0) {
+            log.status(Symbol::info, "/quit: waiting up to 30 s for " + std::to_string(pending) +
+                       (pending == 1 ? " pending message" : " pending messages") + " to be confirmed");
+        }
         const auto timeout = stopping ? std::chrono::seconds(0) : std::chrono::seconds(30);
         const bool complete = client.wait_for_idle(timeout);
         client.stop();
         if (!complete) {
-            std::cerr << "Send outcome is unknown or delivery failed; pending IDs were not confirmed.\n";
+            log.status(Symbol::rejected, "exiting with unconfirmed messages: they may or may not have "
+                                         "been committed");
             return 1;
         }
+        log.status(Symbol::success, "left room " + room + "; all sent messages confirmed");
         return rejected ? 2 : 0;
     } catch (const std::exception& error) {
-        std::cerr << "Client failed: " << error.what()
-                  << ". Any pending sends have an unknown outcome.\n";
+        distchat::ClientLog(std::cerr, distchat::stderr_is_terminal()).status(
+            distchat::ClientLog::Symbol::rejected, std::string("client failed: ") + error.what() +
+            "; pending messages have an unknown outcome");
         return 1;
     }
 }

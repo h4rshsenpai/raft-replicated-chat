@@ -5,7 +5,9 @@
 
 #include <chrono>
 #include <algorithm>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <syncstream>
 #include <type_traits>
@@ -17,6 +19,7 @@ namespace {
 constexpr std::size_t max_room_requests = 1024;
 constexpr std::size_t max_queued_peer_rpcs = 64;
 constexpr std::chrono::milliseconds peer_rpc_timeout{200};
+constexpr std::chrono::seconds peer_down_report_interval{10};
 constexpr std::size_t max_subscriptions = 64;
 constexpr std::size_t max_pending_sends = 64;
 constexpr std::size_t replay_chunk = 32;
@@ -43,15 +46,99 @@ std::array<std::string, 3> identifiers(const std::array<PeerAddress, 3>& members
     return {members[0].id, members[1].id, members[2].id};
 }
 
+std::string count(std::uint64_t value, std::string_view noun) {
+    return std::to_string(value) + ' ' + std::string(noun) + (value == 1 ? "" : "s");
+}
+
+std::string range(std::uint64_t first, std::uint64_t last) {
+    return first == last ? std::to_string(first) : std::to_string(first) + '-' + std::to_string(last);
+}
+
+std::string seconds(Raft::Clock::duration duration) {
+    return seconds_text(duration);
+}
+
+RoleBadge badge(Role role, bool ready) {
+    switch (role) {
+    case Role::leader:
+        return ready ? RoleBadge{"LEADER*", Tone::good} : RoleBadge{"LEADER", Tone::warn};
+    case Role::candidate:
+        return {"CANDIDATE", Tone::accent};
+    case Role::follower:
+        break;
+    }
+    return {"FOLLOWER", Tone::info};
+}
+
+// Messages vs NOOPs among log entries (first, last], 1-based log indices.
+struct EntrySummary {
+    std::uint64_t messages = 0;
+    std::uint64_t noops = 0;
+    std::uint64_t first_seq = 0;
+    std::uint64_t last_seq = 0;
+    const v1::LogEntry* only_message = nullptr;
+
+    std::string text() const {
+        std::string result = count(messages, "message");
+        if (messages > 0) {
+            result += " (seq " + range(first_seq, last_seq) + ")";
+        }
+        if (noops == 0) {
+            return result;
+        }
+        return (messages == 0 ? "" : result + " + ") + count(noops, "NOOP");
+    }
+};
+
+EntrySummary summarize(const std::vector<v1::LogEntry>& entries, std::uint64_t after,
+                       std::uint64_t through) {
+    EntrySummary summary;
+    for (auto index = after + 1; index <= through && index <= entries.size(); ++index) {
+        const auto& entry = entries[static_cast<std::size_t>(index - 1)];
+        if (entry.kind() == v1::LogEntry::NOOP) {
+            ++summary.noops;
+            continue;
+        }
+        if (summary.messages++ == 0) {
+            summary.first_seq = entry.message().room_seq();
+        }
+        summary.last_seq = entry.message().room_seq();
+        summary.only_message = &entry;
+    }
+    if (summary.messages != 1) {
+        summary.only_message = nullptr;
+    }
+    return summary;
+}
+
+// gRPC details are long chains; the last clause names the actual cause.
+std::string short_cause(const grpc::Status& status) {
+    const auto& detail = status.error_message();
+    const auto separator = detail.rfind(": ");
+    const auto cause = separator == std::string::npos ? detail : detail.substr(separator + 2);
+    return cause + ", gRPC " + std::to_string(status.error_code());
+}
+
 }
 
 Room::Room(const std::filesystem::path& wal_path, std::string id, std::string room_id,
-           const std::array<PeerAddress, 3>& members, BatchOptions batching)
+           const std::array<PeerAddress, 3>& members, const ServerLog& log, BatchOptions batching)
     : room_id_(std::move(room_id)), wal_(wal_path),
       raft_(wal_, id, room_id_, identifiers(members), Raft::Clock::now(), std::random_device{}()),
-      batching_(batching), id_(std::move(id)) {
+      batching_(batching), id_(std::move(id)), log_(log) {
     batching_.validate();
     history_.synchronize(raft_.entries(), 0);
+    publish_view();
+    const auto& entries = raft_.entries();
+    if (entries.empty()) {
+        say("loaded WAL: empty (new room)");
+    } else {
+        say("loaded WAL: " + std::to_string(entries.size()) +
+            (entries.size() == 1 ? " entry" : " entries") +
+            " = " + summarize(entries, 0, entries.size()).text() +
+            ", last entry term " + std::to_string(entries.back().term()) +
+            "; commit point unknown until a leader confirms it");
+    }
     for (const auto& member : members) {
         addresses_.emplace(member.id, member.address);
         if (member.id != id_) {
@@ -281,9 +368,16 @@ void Room::flush_proposals() {
     if (proposals_.empty()) {
         return;
     }
-    raft_.propose_batch(proposals_, Raft::Clock::now());
-    std::osyncstream(std::clog) << "node=" << id_ << " room=" << room_id_
-        << " event=batch entries=" << proposals_.size() << " reserved_bytes=" << proposal_bytes_ << '\n';
+    const auto first = raft_.propose_batch(proposals_, Raft::Clock::now());
+    const auto last = raft_.entries().size();
+    const auto summary = summarize(raft_.entries(), first - 1, last);
+    say("batch: " + count(summary.messages, "message") + " -> log " + range(first, last) +
+        ", seq " + range(summary.first_seq, summary.last_seq) + " (" +
+        std::to_string(proposal_bytes_) + " B), replicating");
+    std::ostringstream event;
+    event << "node=" << id_ << " room=" << room_id_
+          << " event=batch entries=" << proposals_.size() << " reserved_bytes=" << proposal_bytes_;
+    log_.event(event.str());
     proposals_.clear();
     proposal_bytes_ = 0;
 }
@@ -363,25 +457,113 @@ void Room::stop_pending(std::exception_ptr error) {
 
 void Room::fail(std::exception_ptr error, const char* description) {
     failed_.store(true);
-    std::osyncstream(std::cerr) << "node=" << id_ << " room=" << room_id_
-                               << " fatal=" << description << '\n';
+    say(std::string("FATAL: ") + description + "; room stopped, server is exiting", Tone::bad);
+    log_.event("node=" + id_ + " room=" + room_id_ + " fatal=" + description);
     stop_pending(error);
     incoming_.notify_all();
     outgoing_.notify_all();
 }
 
+void Room::say(std::string_view text, Tone tone) const {
+    log_.room(room_id_, view_term_.load(), badge(view_role_.load(), view_ready_.load()), text, tone);
+}
+
+void Room::publish_view() {
+    const auto state = raft_.status();
+    view_term_.store(state.term);
+    view_role_.store(state.role);
+    view_ready_.store(state.ready);
+}
+
 void Room::observe(const RaftStatus& before) {
     const auto after = raft_.status();
-    if (before.role != after.role || before.term != after.term ||
-        before.leader_id != after.leader_id || before.ready != after.ready ||
-        before.commit_index != after.commit_index) {
-        std::osyncstream(std::clog)
-            << "monotonic_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   Raft::Clock::now().time_since_epoch()).count()
-            << " node=" << id_ << " room=" << room_id_ << " term=" << after.term
-            << " role=" << role_name(after.role) << " leader=" << after.leader_id
-            << " ready=" << after.ready << " commit_index=" << after.commit_index
-            << " room_seq=" << after.last_committed_seq << '\n';
+    if (before.role == after.role && before.term == after.term &&
+        before.leader_id == after.leader_id && before.ready == after.ready &&
+        before.commit_index == after.commit_index) {
+        return;
+    }
+    const auto now = Raft::Clock::now();
+    {
+        std::ostringstream event;
+        event << "monotonic_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     now.time_since_epoch()).count()
+              << " node=" << id_ << " room=" << room_id_ << " term=" << after.term
+              << " role=" << role_name(after.role) << " leader=" << after.leader_id
+              << " ready=" << after.ready << " commit_index=" << after.commit_index
+              << " room_seq=" << after.last_committed_seq;
+        log_.event(event.str());
+    }
+    publish_view();
+    const auto attempts = [this] {
+        return campaign_.elections == 1 ? std::string("first attempt")
+                                        : std::to_string(campaign_.elections) + " attempts";
+    };
+
+    if (after.role == Role::candidate) {
+        if (before.role != Role::candidate) {
+            campaign_ = {true, 1, now, now};
+            std::string peers;
+            for (const auto& [peer, address] : addresses_) {
+                if (peer != id_) {
+                    peers += (peers.empty() ? "" : ", ") + peer;
+                }
+            }
+            say("no leader heard within the election timeout -> election started, asking " +
+                peers + " for votes");
+        } else if (after.term > before.term) {
+            ++campaign_.elections;
+            if (now - campaign_.last_report >= peer_down_report_interval) {
+                campaign_.last_report = now;
+                say("still no majority: " + count(campaign_.elections - 1, "election") +
+                    " failed in " + seconds(now - campaign_.start), Tone::warn);
+            }
+        }
+    } else if (after.role == Role::leader && before.role != Role::leader) {
+        say("won election by majority (" + attempts() + ") -> appended activation NOOP at log " +
+            std::to_string(after.last_log_index), Tone::good);
+        campaign_ = {};
+    } else if (before.role == Role::leader && after.role == Role::follower) {
+        say(after.term > before.term
+                ? "stepped down: saw higher term " + std::to_string(after.term) +
+                      "; no longer accepting clients"
+                : std::string("stepped down: no majority heard for 1 s; no longer accepting clients"),
+            Tone::warn);
+    } else if (before.role == Role::candidate && after.role == Role::follower) {
+        say("election abandoned after " + attempts() + ": " +
+            (after.term > before.term
+                 ? "another server is campaigning in higher term " + std::to_string(after.term)
+                 : "another server won term " + std::to_string(after.term)));
+        campaign_ = {};
+    } else if (after.role == Role::follower && after.term > before.term && after.leader_id.empty()) {
+        say("new term " + std::to_string(after.term) + " started by another server's election");
+    }
+
+    if (after.role == Role::follower && !after.leader_id.empty() &&
+        after.leader_id != before.leader_id) {
+        say("following " + after.leader_id);
+    }
+
+    if (after.ready && !before.ready) {
+        const auto history = summarize(raft_.entries(), 0, after.commit_index);
+        say("READY: activation NOOP at log " + std::to_string(after.commit_index) +
+            " committed; history = " + history.text() + "; next seq " +
+            std::to_string(after.last_committed_seq + 1) + "; accepting clients", Tone::good);
+    } else if (after.commit_index > before.commit_index) {
+        const auto summary = summarize(raft_.entries(), before.commit_index, after.commit_index);
+        const auto span = range(before.commit_index + 1, after.commit_index);
+        if (const auto* entry = summary.only_message; entry != nullptr && summary.noops == 0) {
+            const auto& message = entry->message();
+            say("committed seq " + std::to_string(message.room_seq()) + " from " + message.client_id() +
+                " (msg " + message.message_id().substr(0, 8) + ", log " + span + ")");
+        } else if (summary.messages == 0) {
+            say("committed " + count(summary.noops, "NOOP") + " at log " + span +
+                " (leader activation marker, not a chat message)");
+        } else {
+            // A restarted replica learns the commit point from the leader all at once.
+            const bool catch_up = after.role == Role::follower && before.commit_index == 0;
+            say(std::string(catch_up ? "caught up: " : "") + "committed log " + span + " = " +
+                summary.text());
+        }
     }
 }
 
@@ -457,6 +639,58 @@ void Room::run(std::stop_token stop) {
     close_sessions();
 }
 
+void Room::record_peer_result(const std::string& peer, const grpc::Status& result) {
+    enum class Report { none, unreachable, still_unreachable, reachable };
+    auto report = Report::none;
+    std::uint64_t failures = 0;
+    Raft::Time since{};
+    const auto now = Raft::Clock::now();
+    {
+        std::lock_guard lock(health_mutex_);
+        auto& health = health_[peer];
+        if (!result.ok()) {
+            ++health.failures;
+            if (!health.down) {
+                health.down = true;
+                health.since = health.last_report = now;
+                report = Report::unreachable;
+            } else if (now - health.last_report >= peer_down_report_interval) {
+                health.last_report = now;
+                report = Report::still_unreachable;
+            }
+        } else if (health.down) {
+            report = Report::reachable;
+        }
+        failures = health.failures;
+        since = health.since;
+        if (report == Report::reachable) {
+            health = {};
+        }
+    }
+    if (report == Report::none) {
+        return;
+    }
+    std::ostringstream event;
+    event << "node=" << id_ << " room=" << room_id_ << " peer=" << peer;
+    const auto down_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
+    if (report == Report::unreachable) {
+        event << " event=peer_unreachable rpc_error=" << result.error_code()
+              << " detail=" << result.error_message();
+        say("peer " + peer + " unreachable (" + short_cause(result) + "); retrying every heartbeat",
+            Tone::warn);
+    } else if (report == Report::still_unreachable) {
+        event << " event=peer_still_unreachable failures=" << failures << " down_ms=" << down_ms
+              << " rpc_error=" << result.error_code();
+        say("peer " + peer + " still unreachable after " + seconds(now - since) + " (" +
+            count(failures, "failed RPC") + ")", Tone::warn);
+    } else {
+        event << " event=peer_reachable failures=" << failures << " down_ms=" << down_ms;
+        say("peer " + peer + " reachable again after " + seconds(now - since) + " (" +
+            count(failures, "failed RPC") + ")", Tone::good);
+    }
+    log_.event(event.str());
+}
+
 void Room::send(std::stop_token stop) {
     while (!stop.stop_requested()) {
         OutboundRpc rpc{};
@@ -487,11 +721,7 @@ void Room::send(std::stop_token stop) {
                 reply = std::move(response);
             }
         }
-        if (!result.ok()) {
-            std::osyncstream(std::clog) << "node=" << id_ << " room=" << room_id_ << " peer=" << rpc.peer_id
-                                      << " rpc_error=" << result.error_code()
-                                      << " detail=" << result.error_message() << '\n';
-        }
+        record_peer_result(rpc.peer_id, result);
         {
             std::lock_guard lock(mutex_);
             if (stopping_) {

@@ -2,3 +2,6 @@ extra.md
 /build/
 /out/
 /data/
+/CLAUDE.md
+/CLAUDE.local.md
+/.claude/
