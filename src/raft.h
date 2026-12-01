@@ -64,6 +64,7 @@ public:
                   const std::optional<PeerReply>& reply, Time now);
     std::vector<OutboundRpc> take_outbound();
     std::uint64_t propose(const v1::ChatMessage& message, Time now);
+    std::uint64_t propose_batch(std::span<const v1::ChatMessage> messages, Time now);
     RaftStatus status() const;
     Time next_deadline() const;
     const std::vector<v1::LogEntry>& entries() const { return wal_.state().entries; }

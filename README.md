@@ -48,8 +48,15 @@ Step 3 is implemented: terminal clients send over bidirectional chat streams,
 receive ACKs only after durable majority commitment, deduplicate retries, and
 resume ordered delivery from their last processed sequence after reconnecting.
 
-Only `general` is active. Additional rooms belong to Step 4; application
-batching, the measurement driver, and latency/recovery reports belong to Step 5.
+Step 4 is implemented: `general` and `spam` are active by default, with an
+optional fixed room list at startup. Each room has independent elections,
+sequence numbers, retry tracking, subscribers, and a durable log on every server.
+
+Step 5 is implemented: bounded durable batching, a repeatable local failure
+demo and measurement driver, and read-only committed-prefix verification.
+See the [local measurement report](docs/measurements.md) for measured latency,
+throughput, recovery phases, and limitations. Remote RCE measurements have
+not been run.
 
 ## Design
 
@@ -87,13 +94,13 @@ The nine storage tests cover restart/replay, durable term/vote rules, suffix rep
 partial records, corruption, malformed operations, size limits, exclusive
 ownership of a WAL, and failure during a write.
 
-Ten deterministic Raft tests cover elections, durable votes, activation,
+Twelve deterministic Raft tests cover elections, durable votes, activation,
 majority/current-term commitment, proven heartbeat prefixes, conflicting logs,
-stale owners, lost majority, malformed requests, and storage failure.
+stale owners, room isolation, batching, lost majority, malformed requests, and storage failure.
 A baseline process-level test starts three real servers on temporary local ports,
 stops the owner, restarts it, removes the majority, and restarts the full cluster.
 It checks that the inherited message and agreed committed log prefix survive.
-The process test preloads its message fixture; it does not exercise client chat yet.
+The baseline process test preloads its message fixture rather than sending through a client.
 Each convergence phase allows 30 seconds for process startup and gRPC connection
 establishment. This is a test deadline, not a measured recovery time.
 
@@ -108,6 +115,18 @@ cursors and payload limits, disconnect/replay with concurrent live traffic,
 long replay, concurrent senders, automatic failover, loss of majority, full
 restart, and shutdown with an active stream. It compares all committed message
 IDs, payloads, and sequences against the sends and observed ACKs.
+
+A third process scenario exercises three configured rooms, including a custom
+room. It checks room-name validation, concurrent isolated delivery, room-scoped
+retry IDs, automatic clients during owner failure, catch-up, loss of majority,
+full restart, replay, and shutdown with active streams. Each room's committed
+WAL prefix on all three servers is compared against its send/ACK history.
+The three process scenarios run with batching enabled and disabled.
+Three verifier cases cover divergent prefixes, unchecked suffixes, invalid room
+histories, distinct files, and non-mutating reads. Two executable demo tests
+exercise the byte cap with 16 KiB payloads, recovery timestamps, saved CSVs,
+the standalone verifier, and rejection of an existing output directory.
+The complete suite contains 39 tests.
 
 ### Run three servers
 
@@ -127,8 +146,12 @@ After building, run each command in a separate Ubuntu terminal at the repository
 
 The default addresses are `127.0.0.1:50051`, `127.0.0.1:50052`, and
 `127.0.0.1:50053`. Data is stored under `data/a`, `data/b`, and `data/c`.
+Both `general` and `spam` start automatically. Each server keeps a separate
+`general.wal` and `spam.wal` inside its data folder. Existing `general` history
+is retained when upgrading from Step 3.
 Logs report `role=leader ready=1` when an owner has committed its activation
-NOOP. Followers report their known leader but do not advertise readiness.
+NOOP for the named room. Different rooms can have different owners.
+Followers report their known leader but do not advertise readiness.
 Visible message sequence remains zero in an empty room; NOOPs use only log indices.
 
 Stop a server with Ctrl+C and restart the same command to rejoin with its saved
@@ -156,6 +179,21 @@ Start the other two commands with `--id b` and `--id c` and the same peer list.
 `--listen host:port` optionally sets the local bind address separately from the
 advertised peer address. This unauthenticated course-project server is for
 local development or a trusted cluster network, not public internet exposure.
+
+### Configure rooms
+
+Repeat `--room name` on each server to replace the default room list, for example:
+
+```bash
+./build/distchat_server --id a --room general --room spam --room project_1
+```
+
+Run the matching commands for `--id b` and `--id c` with the same room list.
+Room names are case-sensitive, distinct, and contain 1-64 ASCII letters, digits,
+hyphens, or underscores. Rooms are configured at startup; clients cannot create
+them. Keep the same membership and room list on all three servers.
+An omitted room's WAL is left untouched, not deleted.
+There is no automatic ownership balancing or transfer back to a restarted server.
 
 ### Storage foundation
 
@@ -189,6 +227,16 @@ With the three servers running, open two more Ubuntu terminals and run:
 ```bash
 ./build/distchat_client --client-id bob
 ```
+
+The client joins `general` unless you select another configured room:
+
+```bash
+./build/distchat_client --room spam --client-id alice
+```
+
+Use another client terminal for each room you want to join. Messages, sequence
+numbers, and retry IDs are scoped to that room; the same client ID can be used
+in different rooms without mixing their conversations.
 
 Type a line and press Enter to send. Committed messages appear as
 `[sequence] client: payload`; ACK diagnostics identify the message ID and its
@@ -229,3 +277,79 @@ Run the complete conversation failure scenario with:
 ```bash
 ctest --test-dir build -R '^cluster[.]chat$' --output-on-failure
 ```
+
+Run the multi-room failure and isolation scenario with:
+
+```bash
+ctest --test-dir build -R '^cluster[.]rooms$' --output-on-failure
+```
+
+### Configure batching
+
+The default owner batches up to 32 new messages, waiting up to 5 ms from the
+first queued message. A conservative 512 KiB serialized-byte budget can flush
+earlier. Timers continue running while messages wait; disk and scheduling
+delays can extend the observed wait. Retries reuse their queued or logged entry,
+and ACKs still require durable majority commitment.
+
+To disable batching, use these flags on all three server commands:
+
+```bash
+./build/distchat_server --id a --batch-size 1 --batch-wait-ms 0
+```
+
+Batch sizes are 1-32 and waits are 0-100 ms. Batching settings need not match for
+consensus safety, but use the same settings for a controlled comparison.
+
+### Run the final demo and measurements
+
+The driver starts three separate servers on reserved local ports using a fresh
+data directory. It does not use or stop your manually running cluster.
+It measures ACK/delivery latency, deliberately discards an ACK observation,
+retries its original ID, disconnects and replays missed messages, crashes the
+owner with SIGKILL, sends a recovery probe, restarts the server, and verifies all
+three durable committed prefixes against the original sends and observed ACKs.
+
+Run these comparisons sequentially inside Ubuntu:
+
+```bash
+./build/distchat_demo --server ./build/distchat_server --output build/results/unbatched --batch-size 1 --batch-wait-ms 0
+./build/distchat_demo --server ./build/distchat_server --output build/results/batched --batch-size 32 --batch-wait-ms 5
+```
+
+Each command defaults to 100 warm-up messages, 3,000 measured messages, 128-byte
+payloads, and a 32-message in-flight window. Options `--warmup`, `--messages`,
+`--payload-bytes`, and `--window` select another workload. The window is at most
+32. Use a new output directory for each run; existing output is never reused.
+Results include `summary.txt`, per-message timestamps and payloads in
+`messages.csv`, `recovery-events.csv`, server logs, and the three room WALs.
+These files are under the ignored build directory.
+
+The workload is fail-fast: an interrupted measurement exits nonzero rather than
+printing success-only percentiles for partial results. A completed summary
+includes success/error/retry counts; discovery errors are counted separately
+from workload failures. Recovery is a single sample per run, not a percentile.
+The recovery probe uses the driver's discovery loop rather than the interactive
+client's reconnect backoff.
+
+### Verify saved logs
+
+Use the `committed_index` in a completed demo's summary:
+
+```bash
+./build/distchat_verify --room general --commit-index N build/results/batched/a/general.wal build/results/batched/b/general.wal build/results/batched/c/general.wal
+```
+
+Replace `N` with the recorded value. For another cluster, stop new sends, record
+a common applied commit index from a ready owner and the caught-up replicas
+through GetRoomInfo, and stop the servers or copy their quiesced data before
+verification. Never infer commitment from the largest WAL index.
+
+The verifier opens existing files read-only, takes shared locks, and never
+repairs or creates a WAL. A running server's exclusive lock prevents concurrent
+inspection. Missing/corrupt files, incomplete tails, behind replicas, divergent
+committed entries, room mismatches, sequence gaps, and duplicate committed IDs
+fail explicitly. Two replica paths are accepted with the third reported as
+unchecked. Hard state and physical record boundaries need not match.
+Entries beyond the supplied boundary are reported as unchecked suffixes;
+they are not assumed committed or required to match.

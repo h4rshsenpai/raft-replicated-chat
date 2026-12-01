@@ -388,19 +388,30 @@ void Raft::complete(const std::string& peer, std::uint64_t serial,
 }
 
 std::uint64_t Raft::propose(const v1::ChatMessage& message, Time now) {
+    return propose_batch(std::span(&message, 1), now);
+}
+
+std::uint64_t Raft::propose_batch(std::span<const v1::ChatMessage> messages, Time now) {
     if (!ready()) {
         throw std::runtime_error("Room has no ready leader");
     }
-    validate_message(message);
-    v1::LogEntry entry;
-    entry.set_log_index(increment(last_index()));
-    entry.set_term(term());
-    entry.set_kind(v1::LogEntry::MESSAGE);
-    *entry.mutable_message() = message;
-    entry.mutable_message()->set_room_seq(increment(sequence_at(last_index())));
-    wal_.append(std::array{entry});
+    require(!messages.empty() && messages.size() <= max_append_entries, "Batch requires 1-32 messages");
+    std::vector<v1::LogEntry> batch;
+    auto sequence = sequence_at(last_index());
+    auto index = last_index();
+    for (const auto& message : messages) {
+        validate_message(message);
+        v1::LogEntry entry;
+        entry.set_log_index(index = increment(index));
+        entry.set_term(term());
+        entry.set_kind(v1::LogEntry::MESSAGE);
+        *entry.mutable_message() = message;
+        entry.mutable_message()->set_room_seq(sequence = increment(sequence));
+        batch.push_back(std::move(entry));
+    }
+    wal_.append(batch);
     replicate(now);
-    return entry.log_index();
+    return batch.front().log_index();
 }
 
 RaftStatus Raft::status() const {

@@ -6,15 +6,18 @@
 #include <grpcpp/grpcpp.h>
 
 #include <memory>
+#include <map>
 #include <string>
 
 namespace distchat {
 
 class Room;
 
+using RoomMap = std::map<std::string, std::unique_ptr<Room>>;
+
 class Services final : public v1::ChatService::Service, public v1::ReplicationService::Service {
 public:
-    explicit Services(Room& room) : room_(room) {}
+    explicit Services(const RoomMap& rooms) : rooms_(rooms) {}
 
     grpc::Status GetRoomInfo(grpc::ServerContext*, const v1::RoomRequest*,
                              v1::RoomInfo*) override;
@@ -26,7 +29,7 @@ public:
                                v1::AppendResponse*) override;
 
 private:
-    Room& room_;
+    const RoomMap& rooms_;
 };
 
 }

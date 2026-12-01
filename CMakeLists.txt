@@ -60,8 +60,15 @@ target_link_libraries(distchat_client_core PUBLIC distchat_proto Threads::Thread
 add_executable(distchat_client src/client_main.cpp)
 target_link_libraries(distchat_client PRIVATE distchat_client_core)
 
+add_library(distchat_verification src/log_verifier.cpp)
+target_link_libraries(distchat_verification PUBLIC distchat_storage)
+add_executable(distchat_verify tools/verify_main.cpp)
+target_link_libraries(distchat_verify PRIVATE distchat_verification)
+add_executable(distchat_demo tools/demo_main.cpp)
+target_link_libraries(distchat_demo PRIVATE distchat_verification Threads::Threads)
+
 set(DISTCHAT_TARGETS distchat_storage distchat_raft distchat_runtime distchat_server
-    distchat_client_core distchat_client)
+    distchat_client_core distchat_client distchat_verification distchat_verify distchat_demo)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -77,7 +84,7 @@ if(BUILD_TESTING)
     target_link_libraries(raft_tests PRIVATE distchat_raft)
     foreach(case IN ITEMS
         activation durable_votes majority_commit current_term_commit heartbeat_prefix
-        conflict_repair stale_owner no_majority malformed_and_stale storage_failure)
+        conflict_repair stale_owner no_majority room_isolation batching malformed_and_stale storage_failure)
         add_test(NAME "raft.${case}" COMMAND raft_tests "${case}")
         set_tests_properties("raft.${case}" PROPERTIES TIMEOUT 15)
     endforeach()
@@ -88,6 +95,30 @@ if(BUILD_TESTING)
     add_test(NAME cluster.chat COMMAND cluster_test
         "$<TARGET_FILE:distchat_server>" "$<TARGET_FILE:distchat_client>")
     set_tests_properties(cluster.chat PROPERTIES TIMEOUT 300)
+    add_test(NAME cluster.rooms COMMAND cluster_test "$<TARGET_FILE:distchat_server>" --rooms)
+    set_tests_properties(cluster.rooms PROPERTIES TIMEOUT 300)
+    add_test(NAME cluster.failover.unbatched COMMAND cluster_test "$<TARGET_FILE:distchat_server>" --unbatched)
+    add_test(NAME cluster.chat.unbatched COMMAND cluster_test
+        "$<TARGET_FILE:distchat_server>" "$<TARGET_FILE:distchat_client>" --unbatched)
+    add_test(NAME cluster.rooms.unbatched COMMAND cluster_test
+        "$<TARGET_FILE:distchat_server>" --rooms --unbatched)
+    set_tests_properties(cluster.failover.unbatched cluster.chat.unbatched
+        cluster.rooms.unbatched PROPERTIES TIMEOUT 300)
+    add_executable(verification_tests tests/verification_test.cpp)
+    target_link_libraries(verification_tests PRIVATE distchat_verification)
+    foreach(case IN ITEMS prefix invalid_history read_only)
+        add_test(NAME "verification.${case}" COMMAND verification_tests "${case}")
+        set_tests_properties("verification.${case}" PROPERTIES TIMEOUT 15)
+    endforeach()
+    list(APPEND DISTCHAT_TARGETS verification_tests)
+    add_executable(demo_test tests/demo_test.cpp)
+    target_link_libraries(demo_test PRIVATE distchat_storage)
+    foreach(mode IN ITEMS batched unbatched)
+        add_test(NAME "demo.${mode}" COMMAND demo_test "$<TARGET_FILE:distchat_demo>"
+            "$<TARGET_FILE:distchat_server>" "$<TARGET_FILE:distchat_verify>" "${mode}")
+        set_tests_properties("demo.${mode}" PROPERTIES TIMEOUT 150)
+    endforeach()
+    list(APPEND DISTCHAT_TARGETS demo_test)
     add_executable(chat_tests tests/chat_test.cpp)
     target_link_libraries(chat_tests PRIVATE distchat_runtime)
     foreach(case IN ITEMS recovery_and_commit suffix_replacement duplicate_log_ids backpressure)

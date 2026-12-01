@@ -45,11 +45,12 @@ std::array<std::string, 3> identifiers(const std::array<PeerAddress, 3>& members
 
 }
 
-Room::Room(const std::filesystem::path& wal_path, std::string id,
-           const std::array<PeerAddress, 3>& members)
-    : wal_(wal_path),
-      raft_(wal_, id, room_id, identifiers(members), Raft::Clock::now(), std::random_device{}()),
-      id_(std::move(id)) {
+Room::Room(const std::filesystem::path& wal_path, std::string id, std::string room_id,
+           const std::array<PeerAddress, 3>& members, BatchOptions batching)
+    : room_id_(std::move(room_id)), wal_(wal_path),
+      raft_(wal_, id, room_id_, identifiers(members), Raft::Clock::now(), std::random_device{}()),
+      batching_(batching), id_(std::move(id)) {
+    batching_.validate();
     history_.synchronize(raft_.entries(), 0);
     for (const auto& member : members) {
         addresses_.emplace(member.id, member.address);
@@ -126,7 +127,7 @@ v1::RoomInfo Room::info() {
     return call([this](Raft& raft) {
         const auto state = raft.status();
         v1::RoomInfo info;
-        info.set_room_id(room_id);
+        info.set_room_id(room_id_);
         info.set_leader_id(state.leader_id);
         if (!state.leader_id.empty()) {
             info.set_leader_address(addresses_.at(state.leader_id));
@@ -171,7 +172,7 @@ std::shared_ptr<ChatSession> Room::open(const v1::Open& request) {
             session->finish({code, description});
             return session;
         };
-        if (request.room_id() != room_id) {
+        if (request.room_id() != room_id_) {
             return reject(request_error(v1::Error::UNKNOWN_ROOM, "Unknown room"),
                           grpc::StatusCode::NOT_FOUND);
         }
@@ -193,7 +194,7 @@ std::shared_ptr<ChatSession> Room::open(const v1::Open& request) {
         }
         subscriptions_.push_back({session, request.after_seq() + 1, history_.last_sequence(), {}});
         v1::ServerEvent event;
-        event.mutable_ready()->set_room_id(room_id);
+        event.mutable_ready()->set_room_id(room_id_);
         session->enqueue(std::move(event));
         return session;
     });
@@ -223,7 +224,21 @@ void Room::submit(const std::shared_ptr<ChatSession>& session, const v1::ClientE
             return;
         }
         auto index = history_.find(session->client_id, send.message_id());
-        if (index) {
+        if (!index) {
+            for (std::size_t n = 0; n < proposals_.size(); ++n) {
+                const auto& queued = proposals_[n];
+                if (queued.client_id() == session->client_id && queued.message_id() == send.message_id()) {
+                    if (queued.payload() != send.payload()) {
+                        session->enqueue(request_error(v1::Error::ID_CONFLICT,
+                            "Retry ID already belongs to a different payload", send.message_id()));
+                        return;
+                    }
+                    index = raft.entries().size() + n + 1;
+                    break;
+                }
+            }
+        }
+        if (index && *index <= raft.entries().size()) {
             const auto& original = raft.entries().at(*index - 1).message();
             if (original.payload() != send.payload()) {
                 session->enqueue(request_error(v1::Error::ID_CONFLICT,
@@ -242,14 +257,35 @@ void Room::submit(const std::shared_ptr<ChatSession>& session, const v1::ClientE
         }
         if (!index) {
             v1::ChatMessage message;
-            message.set_room_id(room_id);
+            message.set_room_id(room_id_);
             message.set_client_id(session->client_id);
             message.set_message_id(send.message_id());
             message.set_payload(send.payload());
-            index = raft.propose(message, Raft::Clock::now());
+            // Reserve enough for maximum-width indices, term, sequence and protobuf framing.
+            const auto bytes = message.ByteSizeLong() + 64;
+            if (proposal_bytes_ + bytes > BatchOptions::max_bytes) {
+                flush_proposals();
+            }
+            if (proposals_.empty()) {
+                batch_deadline_ = Raft::Clock::now() + batching_.max_wait;
+            }
+            proposals_.push_back(std::move(message));
+            proposal_bytes_ += bytes;
+            index = raft.entries().size() + proposals_.size();
         }
         it->waiting.emplace(send.message_id(), *index);
     });
+}
+
+void Room::flush_proposals() {
+    if (proposals_.empty()) {
+        return;
+    }
+    raft_.propose_batch(proposals_, Raft::Clock::now());
+    std::osyncstream(std::clog) << "node=" << id_ << " room=" << room_id_
+        << " event=batch entries=" << proposals_.size() << " reserved_bytes=" << proposal_bytes_ << '\n';
+    proposals_.clear();
+    proposal_bytes_ = 0;
 }
 
 void Room::close(const std::shared_ptr<ChatSession>& session) {
@@ -327,7 +363,7 @@ void Room::stop_pending(std::exception_ptr error) {
 
 void Room::fail(std::exception_ptr error, const char* description) {
     failed_.store(true);
-    std::osyncstream(std::cerr) << "node=" << id_ << " room=" << room_id
+    std::osyncstream(std::cerr) << "node=" << id_ << " room=" << room_id_
                                << " fatal=" << description << '\n';
     stop_pending(error);
     incoming_.notify_all();
@@ -340,7 +376,9 @@ void Room::observe(const RaftStatus& before) {
         before.leader_id != after.leader_id || before.ready != after.ready ||
         before.commit_index != after.commit_index) {
         std::osyncstream(std::clog)
-            << "node=" << id_ << " room=" << room_id << " term=" << after.term
+            << "monotonic_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   Raft::Clock::now().time_since_epoch()).count()
+            << " node=" << id_ << " room=" << room_id_ << " term=" << after.term
             << " role=" << role_name(after.role) << " leader=" << after.leader_id
             << " ready=" << after.ready << " commit_index=" << after.commit_index
             << " room_seq=" << after.last_committed_seq << '\n';
@@ -369,7 +407,9 @@ void Room::run(std::stop_token stop) {
         std::optional<Task> task;
         {
             std::unique_lock lock(mutex_);
-            incoming_.wait_until(lock, stop, raft_.next_deadline(),
+            const auto deadline = proposals_.empty() ? raft_.next_deadline()
+                : std::min(raft_.next_deadline(), batch_deadline_);
+            incoming_.wait_until(lock, stop, deadline,
                                  [this] { return stopping_ || output_drained_ || !tasks_.empty(); });
             if (stopping_ || stop.stop_requested()) {
                 break;
@@ -394,10 +434,17 @@ void Room::run(std::stop_token stop) {
                 task.reset();
             }
             raft_.tick(Raft::Clock::now());
+            if (!raft_.status().ready) {
+                proposals_.clear();
+                proposal_bytes_ = 0;
+            } else if (proposals_.size() >= batching_.max_messages ||
+                       (!proposals_.empty() && Raft::Clock::now() >= batch_deadline_)) {
+                flush_proposals();
+            }
             history_.synchronize(raft_.entries(), raft_.status().commit_index);
+            observe(before);
             pump_sessions();
             flush_outbound();
-            observe(before);
         } catch (const std::exception& error) {
             const auto failure = std::current_exception();
             if (task) {
@@ -441,7 +488,7 @@ void Room::send(std::stop_token stop) {
             }
         }
         if (!result.ok()) {
-            std::osyncstream(std::clog) << "node=" << id_ << " peer=" << rpc.peer_id
+            std::osyncstream(std::clog) << "node=" << id_ << " room=" << room_id_ << " peer=" << rpc.peer_id
                                       << " rpc_error=" << result.error_code()
                                       << " detail=" << result.error_message() << '\n';
         }

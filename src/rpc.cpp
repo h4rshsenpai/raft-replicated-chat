@@ -11,12 +11,13 @@ namespace distchat {
 namespace {
 
 template <typename Function>
-grpc::Status handle(const std::string& room_id, Function function) {
-    if (room_id != Room::room_id) {
+grpc::Status handle(const RoomMap& rooms, const std::string& room_id, Function function) {
+    const auto room = rooms.find(room_id);
+    if (room == rooms.end()) {
         return {grpc::StatusCode::NOT_FOUND, "Unknown room"};
     }
     try {
-        function();
+        function(*room->second);
         return grpc::Status::OK;
     } catch (const std::invalid_argument& error) {
         return {grpc::StatusCode::INVALID_ARGUMENT, error.what()};
@@ -32,7 +33,7 @@ grpc::Status handle(const std::string& room_id, Function function) {
 
 grpc::Status Services::GetRoomInfo(grpc::ServerContext*, const v1::RoomRequest* request,
                                   v1::RoomInfo* response) {
-    return handle(request->room_id(), [&] { *response = room_.info(); });
+    return handle(rooms_, request->room_id(), [&](Room& room) { *response = room.info(); });
 }
 
 grpc::Status Services::Chat(
@@ -42,9 +43,18 @@ grpc::Status Services::Chat(
     if (!stream->Read(&first) || !first.has_open()) {
         return {grpc::StatusCode::INVALID_ARGUMENT, "First chat event must be Open"};
     }
+    const auto found = rooms_.find(first.open().room_id());
+    if (found == rooms_.end()) {
+        v1::ServerEvent event;
+        event.mutable_error()->set_code(v1::Error::UNKNOWN_ROOM);
+        event.mutable_error()->set_description("Unknown room");
+        stream->Write(event);
+        return {grpc::StatusCode::NOT_FOUND, "Unknown room"};
+    }
+    auto& room = *found->second;
     std::shared_ptr<ChatSession> session;
     try {
-        session = room_.open(first.open());
+        session = room.open(first.open());
         if (session->closed()) {
             while (auto event = session->next()) {
                 if (!stream->Write(*event)) {
@@ -61,7 +71,7 @@ grpc::Status Services::Chat(
                         session->abort({grpc::StatusCode::CANCELLED, "Client stopped reading"});
                         break;
                     }
-                    room_.output_drained();
+                    room.output_drained();
                 }
                 if (!session->status().ok()) {
                     session->interrupt();
@@ -73,9 +83,9 @@ grpc::Status Services::Chat(
         try {
             v1::ClientEvent event;
             while (stream->Read(&event)) {
-                room_.submit(session, event);
+                room.submit(session, event);
             }
-            room_.close(session);
+            room.close(session);
         } catch (const std::exception& error) {
             session->abort({grpc::StatusCode::UNAVAILABLE, error.what()});
         }
@@ -96,12 +106,12 @@ grpc::Status Services::Chat(
 
 grpc::Status Services::RequestVote(grpc::ServerContext*, const v1::VoteRequest* request,
                                   v1::VoteResponse* response) {
-    return handle(request->room_id(), [&] { *response = room_.vote(*request); });
+    return handle(rooms_, request->room_id(), [&](Room& room) { *response = room.vote(*request); });
 }
 
 grpc::Status Services::AppendEntries(grpc::ServerContext*, const v1::AppendRequest* request,
                                     v1::AppendResponse* response) {
-    return handle(request->room_id(), [&] { *response = room_.append(*request); });
+    return handle(rooms_, request->room_id(), [&](Room& room) { *response = room.append(*request); });
 }
 
 }

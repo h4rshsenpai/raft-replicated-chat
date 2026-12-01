@@ -4,6 +4,7 @@
 #include "chat_history.h"
 #include "chat_session.h"
 #include "raft.h"
+#include "batch_options.h"
 
 #include <array>
 #include <atomic>
@@ -30,10 +31,8 @@ struct PeerAddress {
 
 class Room {
 public:
-    static constexpr const char* room_id = "general";
-
-    Room(const std::filesystem::path& wal_path, std::string id,
-         const std::array<PeerAddress, 3>& members);
+    Room(const std::filesystem::path& wal_path, std::string id, std::string room_id,
+         const std::array<PeerAddress, 3>& members, BatchOptions batching = {});
     ~Room();
     Room(const Room&) = delete;
     Room& operator=(const Room&) = delete;
@@ -67,6 +66,7 @@ private:
     void run(std::stop_token stop);
     void send(std::stop_token stop);
     void flush_outbound();
+    void flush_proposals();
     void observe(const RaftStatus& before);
     void stop_pending(std::exception_ptr error);
     void fail(std::exception_ptr error, const char* description);
@@ -74,9 +74,14 @@ private:
     void pump_sessions();
     void close_sessions();
 
+    const std::string room_id_;
     Wal wal_;
     Raft raft_;
     ChatHistory history_;
+    BatchOptions batching_;
+    std::vector<v1::ChatMessage> proposals_;
+    std::size_t proposal_bytes_ = 0;
+    Raft::Time batch_deadline_{};
     std::vector<Subscription> subscriptions_;
     std::string id_;
     std::map<std::string, std::string> addresses_;

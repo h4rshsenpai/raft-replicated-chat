@@ -21,6 +21,12 @@ The implementation language is C++.
   snapshots, log compaction, or automatic ownership balancing.
 * Add batching after the unbatched implementation passes failure tests.
 
+Step 4 starts `general` and `spam` by default. Repeated `--room name` flags
+replace that list; every server must receive the same list. Names contain
+1-64 ASCII letters, digits, hyphens, or underscores and must be distinct.
+Each name maps to `<name>.wal` in the server's data directory, preserving the
+existing `general.wal` path. Unconfigured WALs are not removed.
+
 Raft is the ownership and replication algorithm, not another service to deploy.
 Implement its required rules in the project. Arbitrary owner selection followed
 by taking the largest sequence number is not safe: that number might belong to
@@ -277,11 +283,24 @@ repairs that leave the log length unchanged. Committed replay indices hold log
 indices rather than pointers into a reallocating vector.
 
 Batching groups queued MESSAGE entries into one local append/sync and one
-AppendEntries payload per follower. Start with a maximum of 32 messages or a
-5 ms wait from the first queued message, whichever occurs first; also cap
-serialized bytes. Followers persist each received batch before replying.
+AppendEntries payload per follower, subject to existing in-flight RPCs.
+The defaults are a maximum of 32 messages or a 5 ms wait from the first queued
+message, whichever occurs first. A 512 KiB byte budget reserves each serialized
+message plus 64 bytes for maximum-width entry metadata and protobuf framing.
+Flush before adding a message that would exceed this conservative budget.
+Followers persist each received batch before replying.
 ACK each message only after its entry is committed. A batch size of 1 with
 zero wait provides the unbatched comparison.
+
+The room worker stages unpersisted proposals without blocking its timer or peer
+mailbox. Pending retries also search this bounded staging list, including retries
+from overlapping sessions. Reserved log indices become real only when the whole
+validated batch is appended and synced. Ownership loss discards staging and
+closes old sessions; no queued proposal is acknowledged on the strength of a
+reserved index. Logged proposals remain subject to normal Raft suffix repair.
+Count/byte limits are hard bounds; the wait is a scheduling deadline, not a
+real-time guarantee during blocking disk operations. The server flags are
+`--batch-size` (1-32) and `--batch-wait-ms` (0-100).
 
 ## 8. Reconnection and replay
 
@@ -413,6 +432,16 @@ Only the room worker mutates consensus/application state. The Raft component
 decides protocol transitions; the WAL owns durable encoding; RPC adapters do
 not implement a second ordering or election path.
 
+The server owns a fixed map of room names to room instances. RPC adapters
+dispatch RoomInfo, votes, appends, and the initial Chat Open by room name.
+A Chat stream stays attached to that room for its lifetime. Unknown rooms
+return NOT_FOUND, with an UNKNOWN_ROOM event for Chat; no request falls back
+to `general`. The map does not change while RPCs are running.
+Each instance owns its worker, two peer senders, WAL, Raft state, and chat state.
+An instance's fatal storage/consistency error stops the server as before.
+Shutdown stops every room and cancels its streams before draining gRPC, keeping
+the room map alive until every handler has returned.
+
 Develop in these increments:
 
 1. Define protobuf contracts and WAL framing. Test append, restart, partial
@@ -424,8 +453,8 @@ Develop in these increments:
    failure, restart/catch-up, stale owners, and loss of majority.
 5. Add bounded batching, the failure demo, log verification, and measurements.
 
-Increments 1, 2, and 3 are implemented. The runtime currently serves only
-`general`; GetRoomInfo, both peer RPCs, and the client Chat stream are active.
+Increments 1 through 5 are implemented. The runtime serves each configured room;
+GetRoomInfo, both peer RPCs, and the client Chat stream are active.
 The terminal client supports committed sending, stable-ID retries, discovery,
 reconnection, and cursor-based replay.
 Deterministic tests exercise storage, Raft, application indices and client
@@ -433,6 +462,18 @@ retry/gap behavior. The baseline process scenario verifies a preloaded durable
 prefix through elections and restart. The conversation scenario also exercises
 real sends, ACK loss, concurrent delivery, failover, no-majority recovery,
 the terminal executable, and full restart against a send/ACK oracle.
+The multi-room process scenario verifies default/custom configuration, separate
+sequences and retry mappings, concurrent delivery, automatic clients during
+owner failure, restart/catch-up, loss of majority, full restart, and replay.
+It compares each room's committed WAL prefix on all three servers with that
+room's send/ACK oracle. A deterministic test isolates and replaces a stale
+owner in one room while another room retains its owner, term, and log.
+All three process scenarios run in batched and unbatched modes. The standalone
+`distchat_demo` runs a bounded pipelined workload, retry/disconnection/crash
+demonstrations, captures recovery transitions, and compares all three stopped
+WALs against an independent send/ACK oracle. `distchat_verify` checks a supplied
+committed boundary read-only; it does not infer a boundary from persisted data.
+The measured local results and environment are in [measurements.md](measurements.md).
 
 Each increment must preserve its safety checks. Do not substitute a temporary
 unsafe election scheme and then build retry/recovery behavior around it.
@@ -489,6 +530,12 @@ document synchronized-clock accuracy; do not subtract unrelated monotonic
 clocks. Report successful-send percentiles alongside timeouts, retries,
 failures, workload, payload size, batch settings, and throughput.
 
+The local demo uses one gRPC sender and a bounded window, then drains both ACKs
+and deliveries for that window. It records send/ACK/Message observations on its
+own monotonic clock and uses nearest-rank percentiles. Warm-up and failure demos
+are excluded from steady-state latency/throughput. Any failed measured send
+aborts the run without a success summary; partial output is retained for diagnosis.
+
 For recovery, keep a probe sender active across the crash and record:
 
 ```text
@@ -505,6 +552,19 @@ to `t4 - t3`. This is a timeline breakdown; log failed election attempts too.
 Use the same driver clock for total recovery. Across nodes, correlate structured
 events with synchronized wall clocks and state their uncertainty, or report
 server-local phase durations rather than claiming exact cross-host intervals.
+
+For the implemented local driver, Linux processes share the host monotonic clock.
+Room transition lines record `monotonic_ns`, node, room, term, role and readiness
+before ACK delivery is pumped. The t1/t2/t3 boundaries are post-transition
+observations: t1 includes durable self-vote work and t2 includes the local
+activation-NOOP append. Therefore the phase attribution includes storage work
+and observation delay, not exact internal function-entry timing. All observed
+post-crash transitions, including unsuccessful elections, are saved. The driver
+records t0 immediately before killing its owned server and t4 when it reads the
+first recovery ACK from the replacement. It preserves a stable recovery-probe
+ID across the interrupted old-stream write and retry.
+Cross-machine clocks are not correlated by this local-only tool; RCE timings
+must be collected separately rather than reusing its shared-host assumption.
 
 Run locally with separate ports and data folders first. Repeat on RCE nodes
 with the same protocol and configuration format. The final deliverable is

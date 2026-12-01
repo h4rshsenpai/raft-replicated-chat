@@ -1,6 +1,7 @@
 #include "rpc.h"
 #include "room.h"
 #include "file_io.h"
+#include "cli.h"
 
 #include <grpcpp/grpcpp.h>
 
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -35,6 +37,8 @@ struct Config {
     std::filesystem::path data_directory;
     std::string listen;
     std::array<distchat::PeerAddress, 3> members;
+    std::vector<std::string> rooms{"general", "spam"};
+    distchat::BatchOptions batching;
 };
 
 bool valid_id(const std::string& id) {
@@ -51,6 +55,7 @@ Config parse(int argc, char** argv) {
         {"a", distchat::default_addresses[0]}, {"b", distchat::default_addresses[1]},
         {"c", distchat::default_addresses[2]}};
     bool custom_peers = false;
+    bool custom_rooms = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag(argv[i]);
         if (i + 1 == argc) {
@@ -63,6 +68,24 @@ Config parse(int argc, char** argv) {
             config.data_directory = value;
         } else if (flag == "--listen") {
             config.listen = value;
+        } else if (flag == "--room") {
+            if (!custom_rooms) {
+                config.rooms.clear();
+                custom_rooms = true;
+            }
+            config.rooms.push_back(value);
+        } else if (flag == "--batch-size") {
+            const auto count = distchat::unsigned_argument(value);
+            if (count < 1 || count > 32) {
+                throw std::invalid_argument("Batch size must be 1-32");
+            }
+            config.batching.max_messages = static_cast<std::size_t>(count);
+        } else if (flag == "--batch-wait-ms") {
+            const auto wait = distchat::unsigned_argument(value);
+            if (wait > 100) {
+                throw std::invalid_argument("Batch wait must be 0-100 ms");
+            }
+            config.batching.max_wait = std::chrono::milliseconds(wait);
         } else if (flag == "--peer") {
             if (!custom_peers) {
                 peers.clear();
@@ -80,6 +103,13 @@ Config parse(int argc, char** argv) {
     }
     if (!valid_id(config.id) || peers.size() != 3 || !peers.contains(config.id)) {
         throw std::invalid_argument("Use --id a|b|c, or configure exactly three members including self");
+    }
+    std::set<std::string> room_names;
+    for (const auto& room : config.rooms) {
+        if (!valid_id(room) || !room_names.insert(room).second) {
+            throw std::invalid_argument(
+                "Room names must be distinct and contain 1-64 ASCII letters, digits, '-' or '_'");
+        }
     }
     std::set<std::string> addresses;
     std::size_t index = 0;
@@ -127,14 +157,20 @@ void create_data_directory(const std::filesystem::path& path) {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << "Usage: distchat_server --id a|b|c [--data-dir directory] [--listen host:port]\n"
+                     "Batching: --batch-size 1-32 --batch-wait-ms 0-100 (defaults: 32, 5).\n"
+                     "Rooms: general and spam by default; repeat --room name to replace that list.\n"
                      "Custom cluster: repeat --peer id=host:port for all three members on every server.\n";
         return 0;
     }
     try {
         const auto config = parse(argc, argv);
         create_data_directory(config.data_directory);
-        distchat::Room room(config.data_directory / "general.wal", config.id, config.members);
-        distchat::Services services(room);
+        distchat::RoomMap rooms;
+        for (const auto& name : config.rooms) {
+            rooms.emplace(name, std::make_unique<distchat::Room>(
+                config.data_directory / (name + ".wal"), config.id, name, config.members, config.batching));
+        }
+        distchat::Services services(rooms);
         grpc::ServerBuilder builder;
         builder.SetMaxReceiveMessageSize(static_cast<int>(distchat::Raft::max_rpc_bytes));
         builder.SetMaxSendMessageSize(static_cast<int>(distchat::Raft::max_rpc_bytes));
@@ -148,15 +184,23 @@ int main(int argc, char** argv) {
         }
         std::signal(SIGINT, stop_server);
         std::signal(SIGTERM, stop_server);
-        std::cout << "node=" << config.id << " listening=" << config.listen
-                  << " room=general data=" << config.data_directory << std::endl;
-        while (!stopping && !room.failed()) {
+        for (const auto& name : config.rooms) {
+            std::cout << "node=" << config.id << " listening=" << config.listen
+                      << " room=" << name << " data=" << config.data_directory << std::endl;
+        }
+        const auto failed = [&] {
+            return std::any_of(rooms.begin(), rooms.end(),
+                               [](const auto& entry) { return entry.second->failed(); });
+        };
+        while (!stopping && !failed()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        room.stop();
+        for (const auto& [name, room] : rooms) {
+            room->stop();
+        }
         server->Shutdown();
         server->Wait();
-        return room.failed() ? 1 : 0;
+        return failed() ? 1 : 0;
     } catch (const std::exception& error) {
         std::cerr << "Server failed: " << error.what() << '\n';
         return 1;

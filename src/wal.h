@@ -23,7 +23,8 @@ class Wal {
 public:
     static constexpr std::size_t max_record_bytes = 1024 * 1024;
 
-    explicit Wal(const std::filesystem::path& path);
+    enum class Access { read_write, read_only };
+    explicit Wal(const std::filesystem::path& path, Access access = Access::read_write);
     ~Wal() = default;
 
     Wal(const Wal&) = delete;
@@ -42,6 +43,7 @@ private:
 
     std::filesystem::path path_;
     FileDescriptor fd_;
+    Access access_;
     bool failed_ = false;
     RecoveredState state_;
 };

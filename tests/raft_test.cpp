@@ -44,7 +44,7 @@ struct Node {
 
 class Network {
 public:
-    Network() {
+    explicit Network(std::string room = "general") : room(std::move(room)) {
         for (const auto& id : members) {
             restart(id);
         }
@@ -55,7 +55,7 @@ public:
         node.raft.reset();
         node.wal.reset();
         node.wal = std::make_unique<Wal>(temporary.path / (id + ".wal"));
-        node.raft = std::make_unique<Raft>(*node.wal, id, "general", members, now,
+        node.raft = std::make_unique<Raft>(*node.wal, id, room, members, now,
                                          static_cast<std::uint32_t>(id[0]));
     }
 
@@ -107,10 +107,12 @@ public:
 
     std::uint64_t propose(const std::string& id, const std::string& text) {
         auto value = message(0, 0, 0, text).message();
+        value.set_room_id(room);
         value.set_message_id(text);
         return at(id).propose(value, now);
     }
 
+    const std::string room;
     TempDirectory temporary;
     Raft::Time now{};
     std::map<std::string, Node> nodes;
@@ -299,6 +301,83 @@ void no_majority() {
     expect_throw<std::runtime_error>([&] { network.propose("a", "unavailable"); });
 }
 
+void room_isolation() {
+    Network general;
+    Network spam("spam");
+    general.elect("a");
+    spam.elect("b");
+    general.propose("a", "general-first");
+    spam.propose("b", "spam-first");
+    general.pump();
+    spam.pump();
+    const auto spam_before = spam.at("b").status();
+    const auto spam_log = spam.at("b").entries();
+    const auto general_commit = general.at("a").status().commit_index;
+    general.isolate("a");
+    general.elect("b");
+    general.propose("a", "stale-owner");
+    general.propose("b", "new-owner");
+    general.pump();
+    check(general.at("a").status().commit_index == general_commit,
+          "Stale room owner committed without a majority");
+    check(spam.at("b").status().ready &&
+              spam.at("b").status().term == spam_before.term &&
+              spam.at("b").status().commit_index == spam_before.commit_index &&
+              spam.at("b").entries().size() == spam_log.size(),
+          "Another room's election changed this room's owner or commitment");
+    for (std::size_t i = 0; i < spam_log.size(); ++i) {
+        check(spam.at("b").entries()[i].SerializeAsString() == spam_log[i].SerializeAsString(),
+              "Another room's election changed this room's log");
+    }
+    auto foreign = vote("b", general.at("b").status().term + 100);
+    foreign.set_room_id("spam");
+    expect_throw<std::invalid_argument>([&] {
+        general.at("b").receive_vote(foreign, general.now);
+    });
+    general.blocked.clear();
+    general.now += 100ms;
+    general.at("b").tick(general.now);
+    general.pump();
+    check(general.at("a").status().role == Role::follower &&
+              general.at("a").status().last_committed_seq == 2 &&
+              general.at("a").entries().back().message().payload() == "new-owner",
+          "Returning room owner was not fenced and repaired");
+    general.propose("b", "general-next");
+    spam.propose("b", "spam-next");
+    general.pump();
+    spam.pump();
+    check(general.at("b").status().last_committed_seq == 3 &&
+              spam.at("b").status().last_committed_seq == 2 &&
+              spam.at("b").entries().back().message().room_id() == "spam",
+          "Independent rooms shared a sequence counter");
+}
+
+void batching() {
+    Network network;
+    network.elect("a");
+    auto first = message(0, 0, 0, "batch-first").message();
+    auto second = message(0, 0, 0, "batch-second").message();
+    second.set_message_id("second");
+    const auto before = network.at("a").status();
+    const auto index = network.at("a").propose_batch(std::array{first, second}, network.now);
+    check(index == before.last_log_index + 1 &&
+              network.at("a").status().last_log_index == index + 1 &&
+              network.at("a").status().commit_index == before.commit_index,
+          "Local batch append acknowledged itself or assigned incorrect indices");
+    network.pump();
+    check(network.at("a").status().last_committed_seq == 2 &&
+              network.at("b").entries().back().message().room_seq() == 2,
+          "Batch replication lost ordered messages");
+    const auto size = network.at("a").entries().size();
+    second.set_room_id("another-room");
+    expect_throw<std::invalid_argument>([&] {
+        network.at("a").propose_batch(std::array{first, second}, network.now);
+    });
+    check(network.at("a").entries().size() == size, "Invalid batch persisted a partial prefix");
+    network.restart("b");
+    check(network.at("b").entries().size() == size, "Batch was not durable on its follower");
+}
+
 void malformed_and_stale() {
     Network network;
     auto invalid = vote("outsider", 100);
@@ -360,7 +439,7 @@ void storage_failure() {
 }
 
 int main(int argc, char** argv) {
-    const std::array<TestCase, 10> cases{{
+    const std::array<TestCase, 12> cases{{
         {"activation", activation},
         {"durable_votes", durable_votes},
         {"majority_commit", majority_commit},
@@ -369,6 +448,8 @@ int main(int argc, char** argv) {
         {"conflict_repair", conflict_repair},
         {"stale_owner", stale_owner},
         {"no_majority", no_majority},
+        {"room_isolation", room_isolation},
+        {"batching", batching},
         {"malformed_and_stale", malformed_and_stale},
         {"storage_failure", storage_failure},
     }};

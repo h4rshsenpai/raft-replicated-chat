@@ -125,7 +125,7 @@ bool read_input(distchat::Client& client) {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << "Usage: distchat_client [--room general] [--client-id ID] "
+        std::cout << "Usage: distchat_client [--room name] [--client-id ID] "
                      "[--server host:port ...]\n"
                      "Enter messages; /retry retries pending IDs, /disconnect reconnects, /quit exits.\n";
         return 0;

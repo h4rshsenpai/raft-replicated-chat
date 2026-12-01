@@ -4,6 +4,7 @@
 #include "file_io.h"
 #include "rpc.h"
 #include "test_support.h"
+#include "../tools/process.h"
 
 #include <grpcpp/grpcpp.h>
 
@@ -25,185 +26,28 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern char** environ;
-
 namespace {
 
 using namespace distchat;
 using namespace distchat::test;
+using namespace distchat::tools;
 using namespace std::chrono_literals;
-
-// Allow cold WSL startup plus gRPC's default 20-second connection attempt.
-constexpr auto convergence_timeout = 30s;
-
-class SpawnActions {
-public:
-    SpawnActions() {
-        const int result = posix_spawn_file_actions_init(&actions);
-        if (result != 0) {
-            throw std::system_error(result, std::generic_category(), "initialize spawn actions");
-        }
-    }
-    ~SpawnActions() { posix_spawn_file_actions_destroy(&actions); }
-    SpawnActions(const SpawnActions&) = delete;
-    SpawnActions& operator=(const SpawnActions&) = delete;
-
-    posix_spawn_file_actions_t actions;
-};
-
-class Process {
-public:
-    ~Process() { stop(); }
-    Process() = default;
-    Process(const Process&) = delete;
-    Process& operator=(const Process&) = delete;
-
-    void start(std::vector<std::string> arguments, const std::filesystem::path& log,
-               const std::optional<std::filesystem::path>& input = std::nullopt) {
-        check(pid_ < 0, "Process already running");
-        FileDescriptor output(::open(log.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600));
-        if (output.get() < 0) {
-            throw_io_error("open test server log");
-        }
-        SpawnActions actions;
-        FileDescriptor source;
-        if (input) {
-            source.reset(::open(input->c_str(), O_RDONLY | O_CLOEXEC));
-            if (source.get() < 0) {
-                throw_io_error("open test client input");
-            }
-            const int result = posix_spawn_file_actions_adddup2(&actions.actions, source.get(), STDIN_FILENO);
-            if (result != 0) {
-                throw std::system_error(result, std::generic_category(), "redirect child input");
-            }
-        }
-        for (int target : {STDOUT_FILENO, STDERR_FILENO}) {
-            const int result = posix_spawn_file_actions_adddup2(&actions.actions, output.get(), target);
-            if (result != 0) {
-                throw std::system_error(result, std::generic_category(), "redirect child output");
-            }
-        }
-        std::vector<char*> argv;
-        for (auto& argument : arguments) {
-            argv.push_back(argument.data());
-        }
-        argv.push_back(nullptr);
-        const int result = posix_spawn(&pid_, arguments.front().c_str(), &actions.actions,
-                                       nullptr, argv.data(), environ);
-        if (result != 0) {
-            pid_ = -1;
-            throw std::system_error(result, std::generic_category(), "start server process");
-        }
-    }
-
-    bool running() {
-        if (pid_ < 0) {
-            return false;
-        }
-        int status = 0;
-        const auto result = ::waitpid(pid_, &status, WNOHANG);
-        if (result == 0 || (result < 0 && errno == EINTR)) {
-            return true;
-        }
-        if (result < 0) {
-            throw std::system_error(errno, std::generic_category(), "check child process");
-        }
-        pid_ = -1;
-        throw std::runtime_error("Test server exited unexpectedly; wait status=" + std::to_string(status));
-    }
-
-    int wait(std::chrono::seconds timeout) {
-        check(pid_ > 0, "No test child to wait for");
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        while (std::chrono::steady_clock::now() < deadline) {
-            int status = 0;
-            const auto result = ::waitpid(pid_, &status, WNOHANG);
-            if (result == pid_) {
-                pid_ = -1;
-                return status;
-            }
-            if (result < 0 && errno != EINTR) {
-                throw_io_error("wait for test client");
-            }
-            std::this_thread::sleep_for(50ms);
-        }
-        throw std::runtime_error("Test client did not finish before its deadline");
-    }
-
-    int stop(int signal = SIGKILL) noexcept {
-        if (pid_ < 0) {
-            return 0;
-        }
-        if (::kill(pid_, signal) < 0 && errno != ESRCH) {
-            std::cerr << "Could not stop test server PID " << pid_ << '\n';
-            std::abort();
-        }
-        int status = 0;
-        pid_t result = 0;
-        do {
-            result = ::waitpid(pid_, &status, 0);
-        } while (result < 0 && errno == EINTR);
-        if (result < 0) {
-            std::cerr << "Could not reap test server PID " << pid_ << '\n';
-            std::abort();
-        }
-        pid_ = -1;
-        return status;
-    }
-
-private:
-    pid_t pid_ = -1;
-};
-
-std::array<std::string, 3> allocate_addresses() {
-    std::array<FileDescriptor, 3> sockets;
-    std::array<std::string, 3> addresses;
-    for (std::size_t i = 0; i < sockets.size(); ++i) {
-        sockets[i].reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
-        if (sockets[i].get() < 0) {
-            throw_io_error("open test socket");
-        }
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (::bind(sockets[i].get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
-            throw std::system_error(errno, std::generic_category(), "reserve test port");
-        }
-        socklen_t size = sizeof(address);
-        if (::getsockname(sockets[i].get(), reinterpret_cast<sockaddr*>(&address), &size) < 0) {
-            throw std::system_error(errno, std::generic_category(), "read test port");
-        }
-        addresses[i] = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
-    }
-    return addresses;
-}
-
-template <typename Predicate>
-void wait_for(Predicate predicate, std::string_view failure,
-              std::chrono::seconds timeout = convergence_timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (predicate()) {
-            return;
-        }
-        std::this_thread::sleep_for(50ms);
-    }
-    throw std::runtime_error(std::string(failure));
-}
 
 class Conversation {
 public:
-    Conversation(const std::string& address, std::string client, std::uint64_t after)
-        : stub_(v1::ChatService::NewStub(make_channel(address))), cursor(after) {
+    Conversation(const std::string& address, std::string client, std::uint64_t after,
+                 std::string room = "general")
+        : room_(std::move(room)), stub_(v1::ChatService::NewStub(make_channel(address))), cursor(after) {
         context_.set_deadline(std::chrono::system_clock::now() + 30s);
         stream_ = stub_->Chat(&context_);
         v1::ClientEvent event;
-        event.mutable_open()->set_room_id("general");
+        event.mutable_open()->set_room_id(room_);
         event.mutable_open()->set_client_id(std::move(client));
         event.mutable_open()->set_after_seq(after);
         check(stream_->Write(event), "Could not write Open");
         v1::ServerEvent ready;
-        check(stream_->Read(&ready) && ready.has_ready(), "Owner did not accept chat subscription");
+        check(stream_->Read(&ready) && ready.has_ready() && ready.ready().room_id() == room_,
+              "Owner did not accept the requested room subscription");
     }
 
     ~Conversation() { close(); }
@@ -275,6 +119,7 @@ public:
 private:
     void record(const v1::ServerEvent& event) {
         if (event.has_message()) {
+            check(event.message().room_id() == room_, "Another room's message entered the stream");
             check(event.message().room_seq() == cursor + 1, "Stream duplicated or skipped a sequence");
             ++cursor;
             messages.push_back(event.message());
@@ -286,6 +131,7 @@ private:
         }
     }
 
+    std::string room_;
     std::unique_ptr<v1::ChatService::Stub> stub_;
     grpc::ClientContext context_;
     std::unique_ptr<grpc::ClientReaderWriter<v1::ClientEvent, v1::ServerEvent>> stream_;
@@ -318,7 +164,10 @@ void rejected_open(const std::string& address, const std::string& room, const st
 
 class Cluster {
 public:
-    explicit Cluster(std::string server) : executable(std::move(server)), addresses(allocate_addresses()) {
+    explicit Cluster(std::string server, std::vector<std::string> configured_rooms = {},
+                     bool batched = true)
+        : executable(std::move(server)), rooms(std::move(configured_rooms)),
+          batched(batched), addresses(allocate_addresses()) {
         for (std::size_t i = 0; i < ids.size(); ++i) {
             std::filesystem::create_directory(temporary.path / ids[i]);
             Wal wal(temporary.path / ids[i] / "general.wal");
@@ -338,28 +187,36 @@ public:
             arguments.push_back("--peer");
             arguments.push_back(ids[i] + "=" + addresses[i]);
         }
+        for (const auto& room : rooms) {
+            arguments.insert(arguments.end(), {"--room", room});
+        }
+        if (!batched) {
+            arguments.insert(arguments.end(), {"--batch-size", "1", "--batch-wait-ms", "0"});
+        }
         processes[index].start(std::move(arguments), temporary.path / (ids[index] + ".log"));
     }
 
-    std::optional<v1::RoomInfo> info(std::size_t index) {
+    std::optional<v1::RoomInfo> info(std::size_t index, const std::string& room = "general") {
         if (!processes[index].running()) {
             return std::nullopt;
         }
         grpc::ClientContext context;
         context.set_deadline(std::chrono::system_clock::now() + 200ms);
         v1::RoomRequest request;
-        request.set_room_id("general");
+        request.set_room_id(room);
         v1::RoomInfo response;
         const auto result = stubs[index]->GetRoomInfo(&context, request, &response);
         if (!result.ok()) {
             last_info[index] = "error=" + std::to_string(result.error_code()) + " " + result.error_message();
             return std::nullopt;
         }
+        check(response.room_id() == room, "Room info was routed to another room");
         last_info[index] = response.ShortDebugString();
         return response;
     }
 
-    v1::RoomInfo converge(std::optional<std::uint64_t> sequence = 1) {
+    v1::RoomInfo converge(std::optional<std::uint64_t> sequence = 1,
+                         const std::string& room = "general") {
         v1::RoomInfo result;
         wait_for([&] {
             std::array<std::optional<v1::RoomInfo>, 3> states;
@@ -368,7 +225,7 @@ public:
                 if (!processes[i].running()) {
                     continue;
                 }
-                states[i] = info(i);
+                states[i] = info(i, room);
                 if (!states[i]) {
                     return false;
                 }
@@ -428,6 +285,7 @@ public:
             start(i);
         }
         const auto first = converge();
+        converge(0, "spam");
         const auto first_owner = owner_index(first);
         check(first.commit_index() >= 2, "Startup failed to commit inherited entries with a NOOP");
 
@@ -797,6 +655,240 @@ public:
         }
     }
 
+    void rooms_exercise() {
+        check(rooms.size() == 3, "Multi-room scenario requires three configured rooms");
+        std::size_t invalid_index = 0;
+        for (const auto& invalid : std::vector<std::string>{
+                 "", "..", "../escape", "path/room", "path\\room", std::string(65, 'r'), "general"}) {
+            Process rejected;
+            const auto log = temporary.path / ("invalid-config-" + std::to_string(invalid_index++) + ".log");
+            rejected.start({executable, "--id", "a", "--data-dir", (temporary.path / "a").string(),
+                            "--room", "general", "--room", invalid}, log);
+            const auto status = rejected.wait(5s);
+            check(WIFEXITED(status) && WEXITSTATUS(status) == 1,
+                  "Invalid or duplicate room configuration was accepted");
+            std::ifstream output(log);
+            const std::string text((std::istreambuf_iterator<char>(output)), {});
+            check(text.find("Room names must be distinct") != std::string::npos,
+                  "Invalid room configuration failed for an unexpected reason: " + text);
+        }
+        std::array<std::vector<v1::ChatMessage>, 3> expected;
+        expected[0].push_back(message(1, 1, 1, "durable-prefix").message());
+        const auto remember = [&](std::size_t room, const std::string& id,
+                                  const std::string& payload, std::uint64_t sequence) {
+            check(sequence == expected[room].size() + 1, "Room reused or skipped a sequence");
+            v1::ChatMessage value;
+            value.set_room_id(rooms[room]);
+            value.set_client_id("shared-client");
+            value.set_message_id(id);
+            value.set_payload(payload);
+            value.set_room_seq(sequence);
+            expected[room].push_back(std::move(value));
+        };
+        const auto publish = [&](std::size_t room, const std::string& id) {
+            const auto state = converge(expected[room].size(), rooms[room]);
+            Conversation sender(addresses[owner_index(state)], "shared-client",
+                                expected[room].size(), rooms[room]);
+            const auto payload = rooms[room] + ":" + id;
+            sender.send(id, payload);
+            remember(room, id, payload, sender.await(id));
+        };
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            start(i);
+        }
+        std::array<std::unique_ptr<Conversation>, 3> senders;
+        std::array<std::unique_ptr<Conversation>, 3> observers;
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            const auto state = converge(expected[i].size(), rooms[i]);
+            const auto& address = addresses[owner_index(state)];
+            senders[i] = std::make_unique<Conversation>(
+                address, "shared-client", expected[i].size(), rooms[i]);
+            observers[i] = std::make_unique<Conversation>(
+                address, "observer", expected[i].size(), rooms[i]);
+            senders[i]->send("shared-id", rooms[i] + ":first");
+        }
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            const auto payload = rooms[i] + ":first";
+            const auto sequence = senders[i]->await("shared-id");
+            remember(i, "shared-id", payload, sequence);
+            observers[i]->receive_to(sequence);
+            check(observers[i]->messages.size() == 1 &&
+                      observers[i]->messages.front().payload() == payload,
+                  "Concurrent room delivery mixed histories");
+            senders[i]->send("shared-id", payload);
+            check(senders[i]->await("shared-id") == sequence, "Room retry created another message");
+            senders[i]->send("shared-id", "conflict");
+            senders[i]->expect_error(v1::Error::ID_CONFLICT);
+            senders[i].reset();
+            observers[i].reset();
+        }
+        publish(0, "general-only");
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            converge(expected[i].size(), rooms[i]);
+        }
+        const auto spam = converge(expected[1].size(), rooms[1]);
+        const auto failed_owner = owner_index(spam);
+        rejected_open(addresses[failed_owner], "missing", "observer", 0, v1::Error::UNKNOWN_ROOM);
+        auto replication = v1::ReplicationService::NewStub(make_channel(addresses[failed_owner]));
+        {
+            grpc::ClientContext context;
+            context.set_deadline(std::chrono::system_clock::now() + 1s);
+            v1::VoteRequest request;
+            request.set_room_id("missing");
+            request.set_candidate_id("a");
+            request.set_term(spam.term() + 100);
+            v1::VoteResponse response;
+            check(replication->RequestVote(&context, request, &response).error_code() ==
+                      grpc::StatusCode::NOT_FOUND, "Unknown-room vote was routed to an existing room");
+        }
+        {
+            grpc::ClientContext context;
+            context.set_deadline(std::chrono::system_clock::now() + 1s);
+            v1::AppendRequest request;
+            request.set_room_id("missing");
+            request.set_leader_id("a");
+            request.set_term(spam.term() + 100);
+            v1::AppendResponse response;
+            check(replication->AppendEntries(&context, request, &response).error_code() ==
+                      grpc::StatusCode::NOT_FOUND, "Unknown-room append was routed to an existing room");
+        }
+        const auto unchanged = info(failed_owner, rooms[1]);
+        check(unchanged && unchanged->term() == spam.term(),
+              "Unknown-room RPC changed an existing room's term");
+        std::array<std::ostringstream, 3> output;
+        std::array<std::ostringstream, 3> diagnostics;
+        std::array<std::unique_ptr<Client>, 3> clients;
+        std::array<std::string, 3> pending_ids;
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            clients[i] = std::make_unique<Client>(
+                ClientConfig{{addresses.begin(), addresses.end()}, rooms[i], "shared-client"},
+                output[i], diagnostics[i]);
+            const auto payload = rooms[i] + ":client-before-failure";
+            const auto id = clients[i]->send(payload);
+            check(clients[i]->wait_for_idle(30s), "Multi-room client could not send before failure");
+            remember(i, id, payload, expected[i].size() + 1);
+        }
+        processes[failed_owner].stop();
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            pending_ids[i] = clients[i]->send(rooms[i] + ":client-during-failure");
+        }
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            const bool delivered = clients[i]->wait_for_idle(30s);
+            clients[i]->stop();
+            check(delivered, "Multi-room client did not recover: " + diagnostics[i].str());
+            const auto sequence = expected[i].size() + 1;
+            remember(i, pending_ids[i], rooms[i] + ":client-during-failure", sequence);
+            check(diagnostics[i].str().find("ack id=" + pending_ids[i] + " seq=" +
+                      std::to_string(sequence)) != std::string::npos &&
+                      output[i].str().find("[" + std::to_string(sequence) + "] shared-client: " +
+                          rooms[i] + ":client-during-failure") != std::string::npos,
+                  "Multi-room client ACK or delivery used the wrong room sequence");
+        }
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            publish(i, "after-owner-failure");
+        }
+        start(failed_owner);
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            converge(expected[i].size(), rooms[i]);
+        }
+        const auto remaining = owner_index(converge(expected[1].size(), rooms[1]));
+        {
+            Conversation minority(addresses[remaining], "shared-client", expected[1].size(), rooms[1]);
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                if (i != remaining) {
+                    processes[i].stop();
+                }
+            }
+            minority.send("uncertain", "pending-spam");
+            minority.send("uncertain", "pending-spam");
+            minority.no_ack("uncertain");
+        }
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            wait_for([&] {
+                const auto state = info(remaining, rooms[i]);
+                return state && !state->ready();
+            }, "A room stayed ready without a majority", 5s);
+            const auto state = info(remaining, rooms[i]);
+            check(state && state->last_committed_room_seq() == expected[i].size(),
+                  "A minority changed a room's committed sequence");
+        }
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (i != remaining) {
+                start(i);
+            }
+        }
+        {
+            const auto state = converge(std::nullopt, rooms[1]);
+            Conversation retry(addresses[owner_index(state)], "shared-client",
+                               expected[1].size(), rooms[1]);
+            retry.send("uncertain", "pending-spam");
+            remember(1, "uncertain", "pending-spam", retry.await("uncertain"));
+        }
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            publish(i, "after-quorum-recovery");
+        }
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            converge(expected[i].size(), rooms[i]);
+        }
+        for (auto& process : processes) {
+            process.stop();
+        }
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            start(i);
+        }
+        std::array<std::uint64_t, 3> committed{};
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            const auto state = converge(expected[i].size(), rooms[i]);
+            const auto& address = addresses[owner_index(state)];
+            Conversation replay(address, "shared-client", 0, rooms[i]);
+            replay.receive_to(expected[i].size());
+            check(replay.messages.size() == expected[i].size(), "Room replay omitted messages");
+            for (std::size_t n = 0; n < expected[i].size(); ++n) {
+                check(replay.messages[n].SerializeAsString() == expected[i][n].SerializeAsString(),
+                      "Restarted room history differs from its send/ACK oracle");
+            }
+            replay.send("shared-id", rooms[i] + ":first");
+            check(replay.await("shared-id") == (i == 0 ? 2 : 1),
+                  "Full restart lost a room's original retry mapping");
+            replay.close();
+            committed[i] = converge(expected[i].size(), rooms[i]).commit_index();
+            observers[i] = std::make_unique<Conversation>(
+                address, "shutdown-reader", expected[i].size(), rooms[i]);
+        }
+        for (auto& process : processes) {
+            const auto status = process.stop(SIGTERM);
+            check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "Multi-room server did not shut down cleanly with active streams");
+        }
+        for (auto& observer : observers) {
+            observer.reset();
+        }
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            std::vector<v1::LogEntry> reference;
+            for (const auto& id : ids) {
+                Wal wal(temporary.path / id / (rooms[i] + ".wal"));
+                const auto& entries = wal.state().entries;
+                check(entries.size() >= committed[i], "A room lost its committed prefix");
+                std::size_t count = 0;
+                for (std::size_t n = 0; n < committed[i]; ++n) {
+                    if (!reference.empty()) {
+                        check(entries[n].SerializeAsString() == reference[n].SerializeAsString(),
+                              "Room replicas disagree on their committed prefix");
+                    }
+                    if (entries[n].kind() == v1::LogEntry::MESSAGE) {
+                        check(count < expected[i].size() &&
+                                  entries[n].message().SerializeAsString() ==
+                                      expected[i][count].SerializeAsString(),
+                              "Room WAL differs from its send/ACK oracle");
+                        ++count;
+                    }
+                }
+                check(count == expected[i].size(), "Room WAL lost an acknowledged message");
+                reference = entries;
+            }
+        }
+    }
+
     std::size_t owner_index(const v1::RoomInfo& state) const {
         for (std::size_t i = 0; i < ids.size(); ++i) {
             if (ids[i] == state.leader_id()) {
@@ -808,6 +900,8 @@ public:
 
     TempDirectory temporary;
     std::string executable;
+    std::vector<std::string> rooms;
+    bool batched;
     const std::array<std::string, 3> ids{"a", "b", "c"};
     std::array<std::string, 3> addresses;
     std::array<std::unique_ptr<v1::ChatService::Stub>, 3> stubs;
@@ -818,14 +912,20 @@ public:
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 && argc != 3) {
-        std::cerr << "Usage: cluster_test <server-executable> [client-executable]\n";
+    const bool unbatched = argc >= 3 && std::string_view(argv[argc - 1]) == "--unbatched";
+    const auto positional = argc - (unbatched ? 1 : 0);
+    if (positional != 2 && positional != 3) {
+        std::cerr << "Usage: cluster_test <server-executable> [client-executable|--rooms] [--unbatched]\n";
         return 2;
     }
     try {
-        Cluster cluster(argv[1]);
+        const bool multiple_rooms = positional == 3 && std::string_view(argv[2]) == "--rooms";
+        Cluster cluster(argv[1], multiple_rooms
+            ? std::vector<std::string>{"general", "spam", "project_1"} : std::vector<std::string>{}, !unbatched);
         try {
-            if (argc == 3) {
+            if (multiple_rooms) {
+                cluster.rooms_exercise();
+            } else if (positional == 3) {
                 cluster.chat_exercise(argv[2]);
             } else {
                 cluster.exercise();

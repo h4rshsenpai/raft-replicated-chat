@@ -151,7 +151,7 @@ void repair_tail(int fd, off_t boundary, off_t original_size, RecoveredState& st
     state.repaired_tail_bytes += static_cast<std::uint64_t>(original_size - boundary);
 }
 
-RecoveredState recover(int fd) {
+RecoveredState recover(int fd, bool read_only) {
     struct stat status {};
     if (::fstat(fd, &status) < 0) {
         throw_io_error("stat WAL");
@@ -161,13 +161,19 @@ RecoveredState recover(int fd) {
     }
 
     RecoveredState state;
+    const auto repair = [&](off_t boundary) {
+        if (read_only) {
+            throw std::runtime_error("Incomplete WAL tail; read-only verification never repairs data");
+        }
+        repair_tail(fd, boundary, status.st_size, state);
+    };
     std::array<char, magic.size()> header {};
     const auto header_size = read_up_to(fd, header.data(), header.size(), 0);
     if (std::string_view(header.data(), header_size) != magic.substr(0, header_size)) {
         throw std::runtime_error("Unrecognized WAL format or damaged file header");
     }
     if (header_size < magic.size()) {
-        repair_tail(fd, 0, status.st_size, state);
+        repair(0);
         write_all(fd, magic);
         sync_file(fd, "fsync WAL header");
     }
@@ -180,7 +186,7 @@ RecoveredState recover(int fd) {
             break;
         }
         if (count < frame_header.size()) {
-            repair_tail(fd, offset, status.st_size, state);
+            repair(offset);
             break;
         }
         if (get_u32(frame_header.data() + 4) != crc32(std::string_view(frame_header.data(), 4))) {
@@ -192,7 +198,7 @@ RecoveredState recover(int fd) {
         }
         std::string bytes(static_cast<std::size_t>(length) + 4, '\0');
         if (read_up_to(fd, bytes.data(), bytes.size(), offset + 8) != bytes.size()) {
-            repair_tail(fd, offset, status.st_size, state);
+            repair(offset);
             break;
         }
         const std::string_view payload(bytes.data(), length);
@@ -211,7 +217,7 @@ RecoveredState recover(int fd) {
         apply(state, record);
         offset += static_cast<off_t>(8 + bytes.size());
     }
-    if (::lseek(fd, 0, SEEK_END) < 0) {
+    if (!read_only && ::lseek(fd, 0, SEEK_END) < 0) {
         throw_io_error("seek to WAL end");
     }
     return state;
@@ -219,24 +225,27 @@ RecoveredState recover(int fd) {
 
 }
 
-Wal::Wal(const std::filesystem::path& path) : path_(path) {
+Wal::Wal(const std::filesystem::path& path, Access access) : path_(path), access_(access) {
     const auto parent = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
     FileDescriptor directory(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (directory.get() < 0) {
         throw_io_error("open WAL parent directory");
     }
+    const bool read_only = access == Access::read_only;
     fd_.reset(::openat(directory.get(), path.filename().c_str(),
-                       O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+                       (read_only ? O_RDONLY : O_RDWR | O_CREAT) | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (fd_.get() < 0) {
         throw_io_error("open WAL");
     }
-    if (::flock(fd_.get(), LOCK_EX | LOCK_NB) < 0) {
+    if (::flock(fd_.get(), (read_only ? LOCK_SH : LOCK_EX) | LOCK_NB) < 0) {
         throw_io_error("lock WAL; another process may own this room's data");
     }
-    state_ = recover(fd_.get());
+    state_ = recover(fd_.get(), read_only);
     // A process restart can expose complete writes that never reached fsync.
-    sync_file(fd_.get(), "fsync recovered WAL");
-    sync_file(directory.get(), "fsync WAL parent directory");
+    if (!read_only) {
+        sync_file(fd_.get(), "fsync recovered WAL");
+        sync_file(directory.get(), "fsync WAL parent directory");
+    }
     if (state_.repaired_tail_bytes != 0) {
         std::clog << "WAL " << path_ << ": removed " << state_.repaired_tail_bytes
                   << " incomplete tail bytes\n";
@@ -268,6 +277,9 @@ void Wal::truncate_from(std::uint64_t first_index, std::uint64_t commit_index) {
 }
 
 void Wal::persist(const v1::WalRecord& record) {
+    if (access_ == Access::read_only) {
+        throw std::logic_error("Cannot mutate a read-only WAL");
+    }
     if (failed_) {
         throw std::runtime_error("WAL is unusable after an I/O failure; stop the replica");
     }
