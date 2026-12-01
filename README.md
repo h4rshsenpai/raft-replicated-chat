@@ -149,10 +149,38 @@ The default addresses are `127.0.0.1:50051`, `127.0.0.1:50052`, and
 Both `general` and `spam` start automatically. Each server keeps a separate
 `general.wal` and `spam.wal` inside its data folder. Existing `general` history
 is retained when upgrading from Step 3.
-Logs report `role=leader ready=1` when an owner has committed its activation
-NOOP for the named room. Different rooms can have different owners.
-Followers report their known leader but do not advertise readiness.
-Visible message sequence remains zero in an empty room; NOOPs use only log indices.
+Different rooms can have different owners.
+
+#### Reading the server console
+
+Each line shows the wall-clock time, node, room, Raft term (`T<n>`), the node's
+role in that room, and what happened:
+
+```text
+18:15:32.450 a  general  T0    FOLLOWER  loaded WAL: empty (new room)
+18:15:33.329 a  general  T1    CANDIDATE no leader heard within the election timeout -> election started, asking b, c for votes
+18:15:33.332 a  general  T1    CANDIDATE peer b unreachable (Connection refused, gRPC 14); retrying every heartbeat
+18:15:43.409 a  general  T14   CANDIDATE still no majority: 13 elections failed in 10.1 s
+18:15:45.513 a  general  T17   LEADER    won election by majority (17 attempts) -> appended activation NOOP at log 1
+18:15:45.515 a  general  T17   LEADER*   READY: activation NOOP at log 1 committed; history = 0 messages + 1 NOOP; next seq 1; accepting clients
+18:15:50.441 a  general  T17   LEADER*   batch: 1 message -> log 2, seq 1 (125 B), replicating
+18:15:50.443 a  general  T17   LEADER*   committed seq 1 from alice (msg a39ec7b8, log 2)
+```
+
+* `LEADER*` is a ready owner accepting clients; `LEADER` is a new owner whose
+  activation NOOP has not committed yet. Followers print `following <id>`.
+* `log` positions count every replicated entry; `seq` counts only chat messages.
+  A NOOP is the marker a new leader commits to confirm everything before it. It
+  uses a log position but never a message number and is never shown to clients,
+  so an empty room can have NOOPs and `next seq 1`.
+* Repeated failed elections and unreachable peers are summarized every 10 seconds
+  instead of printed on every attempt. Leaders keep retrying a down peer each
+  heartbeat so it catches up on restart.
+* Colour is used only when the console is a terminal.
+
+`--event-log file` additionally appends machine-readable `key=value` events
+(role transitions with monotonic nanosecond timestamps, batches, peer
+reachability). The demo driver parses those; nothing parses the console.
 
 Stop a server with Ctrl+C and restart the same command to rejoin with its saved
 data. It starts as a follower; subsequent elections may change the owner.
@@ -209,8 +237,8 @@ mutates Raft and storage state; peer RPCs run separately with bounded queues
 and 200 ms deadlines. A storage or consistency failure stops the server.
 Peer channels use 100 ms initial reconnect backoff, capped at one second.
 Owners keep retrying an unreachable peer every heartbeat so it catches up on
-restart, but log only `peer_unreachable`, a `peer_still_unreachable` reminder
-every 10 seconds, and `peer_reachable` once the peer answers again.
+restart, but log only when it becomes unreachable, a reminder every 10 seconds,
+and when it answers again.
 Client delivery and retry deduplication run on that same room worker.
 
 File-descriptor ownership and durable sync operations share a small
@@ -333,7 +361,8 @@ payloads, and a 32-message in-flight window. Options `--warmup`, `--messages`,
 `--payload-bytes`, and `--window` select another workload. The window is at most
 32. Use a new output directory for each run; existing output is never reused.
 Results include `summary.txt`, per-message timestamps and payloads in
-`messages.csv`, `recovery-events.csv`, server logs, and the three room WALs.
+`messages.csv`, `recovery-events.csv`, server console logs (`<id>.log`),
+machine-readable server events (`<id>.events`), and the three room WALs.
 These files are under the ignored build directory.
 
 The workload is fail-fast: an interrupted measurement exits nonzero rather than

@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <stdexcept>
@@ -35,6 +36,7 @@ void stop_server(int) {
 struct Config {
     std::string id;
     std::filesystem::path data_directory;
+    std::filesystem::path event_log;
     std::string listen;
     std::array<distchat::PeerAddress, 3> members;
     std::vector<std::string> rooms{"general", "spam"};
@@ -66,6 +68,8 @@ Config parse(int argc, char** argv) {
             config.id = value;
         } else if (flag == "--data-dir") {
             config.data_directory = value;
+        } else if (flag == "--event-log") {
+            config.event_log = value;
         } else if (flag == "--listen") {
             config.listen = value;
         } else if (flag == "--room") {
@@ -159,16 +163,36 @@ int main(int argc, char** argv) {
         std::cout << "Usage: distchat_server --id a|b|c [--data-dir directory] [--listen host:port]\n"
                      "Batching: --batch-size 1-32 --batch-wait-ms 0-100 (defaults: 32, 5).\n"
                      "Rooms: general and spam by default; repeat --room name to replace that list.\n"
-                     "Custom cluster: repeat --peer id=host:port for all three members on every server.\n";
+                     "Custom cluster: repeat --peer id=host:port for all three members on every server.\n"
+                     "Machine-readable key=value events: --event-log file (appended; the console is for people).\n";
         return 0;
     }
     try {
         const auto config = parse(argc, argv);
         create_data_directory(config.data_directory);
+        const distchat::ServerLog log(config.id, config.event_log);
+        std::string room_list;
+        for (const auto& name : config.rooms) {
+            room_list += (room_list.empty() ? "" : ", ") + name;
+        }
+        std::string peer_list;
+        for (const auto& member : config.members) {
+            peer_list += (peer_list.empty() ? "" : ", ") + member.id + "=" + member.address;
+        }
+        log.node_line("starting node " + config.id + ": data " + config.data_directory.string() +
+                      ", rooms " + room_list + ", cluster " + peer_list + ", batching up to " +
+                      std::to_string(config.batching.max_messages) + " messages / " +
+                      std::to_string(config.batching.max_wait.count()) + " ms");
+        log.node_line("legend: T<n> = Raft term (election epoch); LEADER* = ready room owner, "
+                      "LEADER = owner still activating");
+        log.node_line("legend: log = replicated entries (chat messages + NOOPs); seq = visible message "
+                      "number; NOOP = marker a new leader commits to confirm earlier entries, never shown "
+                      "to clients");
         distchat::RoomMap rooms;
         for (const auto& name : config.rooms) {
             rooms.emplace(name, std::make_unique<distchat::Room>(
-                config.data_directory / (name + ".wal"), config.id, name, config.members, config.batching));
+                config.data_directory / (name + ".wal"), config.id, name, config.members, log,
+                config.batching));
         }
         distchat::Services services(rooms);
         grpc::ServerBuilder builder;
@@ -185,9 +209,12 @@ int main(int argc, char** argv) {
         }
         std::signal(SIGINT, stop_server);
         std::signal(SIGTERM, stop_server);
+        log.node_line("listening on " + config.listen + "; Ctrl+C to stop");
         for (const auto& name : config.rooms) {
-            std::cout << "node=" << config.id << " listening=" << config.listen
-                      << " room=" << name << " data=" << config.data_directory << std::endl;
+            std::ostringstream event;
+            event << "node=" << config.id << " listening=" << config.listen
+                  << " room=" << name << " data=" << config.data_directory;
+            log.event(event.str());
         }
         const auto failed = [&] {
             return std::any_of(rooms.begin(), rooms.end(),
@@ -201,6 +228,8 @@ int main(int argc, char** argv) {
         }
         server->Shutdown();
         server->Wait();
+        log.node_line(failed() ? "stopped after a fatal room error" : "stopped cleanly",
+                      failed() ? distchat::Tone::bad : distchat::Tone::normal);
         return failed() ? 1 : 0;
     } catch (const std::exception& error) {
         std::cerr << "Server failed: " << error.what() << '\n';
