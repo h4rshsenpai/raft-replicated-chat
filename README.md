@@ -208,6 +208,9 @@ visible sequences through its internal proposal API. Only the room worker
 mutates Raft and storage state; peer RPCs run separately with bounded queues
 and 200 ms deadlines. A storage or consistency failure stops the server.
 Peer channels use 100 ms initial reconnect backoff, capped at one second.
+Owners keep retrying an unreachable peer every heartbeat so it catches up on
+restart, but log only `peer_unreachable`, a `peer_still_unreachable` reminder
+every 10 seconds, and `peer_reachable` once the peer answers again.
 Client delivery and retry deduplication run on that same room worker.
 
 File-descriptor ownership and durable sync operations share a small
@@ -260,9 +263,17 @@ For custom server addresses, provide the whole cluster list:
 ```
 
 The client retries unacknowledged sends after about two seconds and uses bounded,
-jittered reconnect backoff. Streams renew automatically after a 30-second
-deadline so blocked synchronous I/O is bounded. Renewal retains the cursor and
-pending sends; idle clients may reconnect periodically.
+jittered reconnect backoff. Chat streams have no deadline: an idle client keeps
+one stream open indefinitely and never reconnects while its owner stays healthy.
+HTTP/2 keepalive pings every 5 seconds, with a 3-second timeout, detect a server
+that vanished without closing the connection (power loss, network partition,
+stopped process). The client then rediscovers the owner, retaining its cursor
+and pending sends. Servers accept these pings from clients.
+
+While no ready owner is reachable the client prints `owner_unavailable` and keeps
+retrying. Every accepted stream prints `owner_ready` with the room, server
+address, cursor, and number of pending sends, so a recovered room is visible
+without sending a message.
 
 Client cursors and outboxes are in memory, not saved across client process
 restarts. There is no durable client outbox in this milestone.
