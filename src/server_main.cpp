@@ -163,12 +163,34 @@ void create_data_directory(const filesystem::path& path) {
 }
 
 int main(int argc, char** argv) {
-    if (argc == 2 && string_view(argv[1]) == "--help") {
-        cout << "Usage: distchat_server --id a|b|c [--data-dir directory] [--listen host:port]\n"
-                     "Batching: --batch-size 1-32 --batch-wait-ms 0-100 (defaults: 32, 5).\n"
-                     "Rooms: general and spam by default; repeat --room name to replace that list.\n"
-                     "Custom cluster: repeat --peer id=host:port for all three members on every server.\n"
-                     "Machine-readable key=value events: --event-log file (appended; the console is for people).\n";
+    if (wants_help(argc, argv)) {
+        cout << "Usage: distchat_server --id ID [options]\n"
+                "\n"
+                "Runs one member of a three-node chat cluster.\n"
+                "\n"
+                "Required:\n"
+                "  --id ID              This node's id: a, b or c with the default cluster\n"
+                "                       (1-64 letters, digits, '-' or '_' for a custom one)\n"
+                "\n"
+                "Options:\n"
+                "  --data-dir DIR       Where room WALs are stored (default: data/<id>)\n"
+                "  --listen HOST:PORT   Address to bind (default: this node's cluster address)\n"
+                "  --room NAME          Chat room to host; repeat for several. Giving any --room\n"
+                "                       replaces the defaults (general, spam)\n"
+                "  --peer ID=HOST:PORT  Cluster member; repeat exactly three times, with the same\n"
+                "                       values on every server. Default:\n"
+                "                       a=127.0.0.1:50051 b=127.0.0.1:50052 c=127.0.0.1:50053\n"
+                "  --batch-size N       Max messages per log write, 1-32 (default: 32)\n"
+                "  --batch-wait-ms MS   Max wait to fill a batch, 0-100 (default: 5)\n"
+                "  --event-log FILE     Append machine-readable key=value events to FILE\n"
+                "                       (the console output is for people only)\n"
+                "  -h, --help           Show this help and exit\n"
+                "\n"
+                "Example (three terminals):\n"
+                "  distchat_server --id a\n"
+                "  distchat_server --id b\n"
+                "  distchat_server --id c\n"
+                "Stop a server with Ctrl+C.\n";
         return 0;
     }
     try {

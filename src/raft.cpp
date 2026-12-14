@@ -34,13 +34,10 @@ const char* role_name(Role role) {
     throw logic_error("Unknown Raft role");
 }
 
-Raft::Raft(Wal& wal, string id, string room_id,
-           array<string, 3> members, Time now,
-           uint32_t seed, RaftTiming timing)
-    : wal_(wal), id_(move(id)), room_id_(move(room_id)),
-      timing_(timing), random_(seed) {
-    require(!id_.empty() && !room_id_.empty() && room_id_.size() <= 64,
-            "Server and room IDs must be nonempty");
+Raft::Raft(Wal& wal, string id, string room_id, array<string, 3> members, Time now, uint32_t seed, RaftTiming timing)
+    : wal_(wal), id_(move(id)), room_id_(move(room_id)), timing_(timing), random_(seed) {
+    
+    require(!id_.empty() && !room_id_.empty() && room_id_.size() <= 64, "Server and room IDs must be nonempty");
     set<string> unique(members.begin(), members.end());
     require(unique.size() == 3 && unique.contains(id_), "Membership must contain self and two distinct peers");
     for (const auto& member : members) {
@@ -49,8 +46,7 @@ Raft::Raft(Wal& wal, string id, string room_id,
             peers_.emplace(member, Progress{});
         }
     }
-    require(timing_.heartbeat.count() > 0 && timing_.election_min > timing_.heartbeat * 3 &&
-                timing_.election_max >= timing_.election_min,
+    require(timing_.heartbeat.count() > 0 && timing_.election_min > timing_.heartbeat * 3 && timing_.election_max >= timing_.election_min,
             "Invalid heartbeat or election interval");
     uint64_t sequence = 0;
     for (const auto& entry : entries()) {
@@ -95,9 +91,7 @@ uint64_t Raft::sequence_at(uint64_t index) const {
     return 0;
 }
 
-void Raft::reset_election(Time now) {
-    uniform_int_distribution<int64_t> delay(timing_.election_min.count(),
-                                                    timing_.election_max.count());
+void Raft::reset_election(Time now) {uniform_int_distribution<int64_t> delay(timing_.election_min.count(), timing_.election_max.count());
     election_deadline_ = now + chrono::milliseconds(delay(random_));
 }
 
@@ -124,6 +118,7 @@ void Raft::start_election(Time now) {
     votes_ = {id_};
     outbound_.clear();
     reset_election(now);
+    
     for (auto& [peer, progress] : peers_) {
         progress = Progress{};
         progress.serial = serial_ = increment(serial_);
@@ -341,8 +336,7 @@ void Raft::replicate(Time now) {
     }
 }
 
-void Raft::complete(const string& peer, uint64_t serial,
-                    const optional<PeerReply>& reply, Time now) {
+void Raft::complete(const string& peer, uint64_t serial, const optional<PeerReply>& reply, Time now) {
     require(peers_.contains(peer), "Response came from an unknown peer");
     if (reply) {
         const auto reply_term = visit([](const auto& value) { return value.term(); }, *reply);

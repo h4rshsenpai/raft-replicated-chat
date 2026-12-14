@@ -34,8 +34,7 @@ grpc::Status handle(const RoomMap& rooms, const string& room_id, Function functi
 
 }
 
-grpc::Status Services::GetRoomInfo(grpc::ServerContext*, const v1::RoomRequest* request,
-                                  v1::RoomInfo* response) {
+grpc::Status Services::GetRoomInfo(grpc::ServerContext*, const v1::RoomRequest* request, v1::RoomInfo* response) {
     return handle(rooms_, request->room_id(), [&](Room& room) { *response = room.info(); });
 }
 

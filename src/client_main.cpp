@@ -1,5 +1,6 @@
 #include "client.h"
 #include "chat_limits.h"
+#include "cli.h"
 #include "file_io.h"
 
 #include <array>
@@ -125,10 +126,27 @@ bool read_input(distchat::Client& client, const distchat::ClientLog& log) {
 }
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << "Usage: distchat_client [--room name] [--client-id ID] "
-                     "[--server host:port ...]\n"
-                     "Enter messages; /retry retries pending IDs, /disconnect reconnects, /quit exits.\n";
+    if (distchat::wants_help(argc, argv)) {
+        std::cout << "Usage: distchat_client [options]\n"
+                     "\n"
+                     "Terminal chat client: type a line and press Enter to send it.\n"
+                     "\n"
+                     "Options:\n"
+                     "  --client-id ID       Your name in the room (default: generated). Reuse the\n"
+                     "                       same ID to keep message identity across restarts\n"
+                     "  --room NAME          Room to join (default: general)\n"
+                     "  --server HOST:PORT   Server to contact; repeat for several. Giving any\n"
+                     "                       --server replaces the defaults\n"
+                     "                       (127.0.0.1:50051, :50052, :50053)\n"
+                     "  -h, --help           Show this help and exit\n"
+                     "\n"
+                     "Commands while chatting:\n"
+                     "  /retry               Resend messages that are still unconfirmed\n"
+                     "  /disconnect          Drop the connection and reconnect\n"
+                     "  /quit                Exit (waits up to 30 s for pending messages)\n"
+                     "\n"
+                     "Example:\n"
+                     "  distchat_client --client-id alice --room spam\n";
         return 0;
     }
     try {

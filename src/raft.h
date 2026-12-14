@@ -53,15 +53,13 @@ public:
     static constexpr std::size_t max_rpc_bytes = 1024 * 1024;
     static constexpr std::size_t max_message_bytes = distchat::max_message_bytes;
 
-    Raft(Wal& wal, std::string id, std::string room_id,
-         std::array<std::string, 3> members, Time now,
-         std::uint32_t seed, RaftTiming timing = {});
+    Raft(Wal& wal, std::string id, std::string room_id, std::array<std::string, 3> members, Time now, std::uint32_t seed, RaftTiming timing = {});
 
     void tick(Time now);
     v1::VoteResponse receive_vote(const v1::VoteRequest& request, Time now);
     v1::AppendResponse receive_append(const v1::AppendRequest& request, Time now);
-    void complete(const std::string& peer, std::uint64_t serial,
-                  const std::optional<PeerReply>& reply, Time now);
+    void complete(const std::string& peer, std::uint64_t serial, const std::optional<PeerReply>& reply, Time now);
+    
     std::vector<OutboundRpc> take_outbound();
     std::uint64_t propose(const v1::ChatMessage& message, Time now);
     std::uint64_t propose_batch(std::span<const v1::ChatMessage> messages, Time now);
@@ -87,6 +85,7 @@ private:
     }
     std::uint64_t term_at(std::uint64_t index) const;
     std::uint64_t sequence_at(std::uint64_t index) const;
+    
     void reset_election(Time now);
     void step_down(std::uint64_t term, Time now);
     void start_election(Time now);
